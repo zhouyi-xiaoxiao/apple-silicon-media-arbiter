@@ -1,6 +1,6 @@
 [build-system]
-requires = []
-build-backend = "setuptools.build_meta:__legacy__"
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "apple-silicon-media-arbiter"
