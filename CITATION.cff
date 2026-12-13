@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it."
+type: software
+title: "Apple Silicon Media Arbiter"
+authors:
+  - family-names: Zhouyi
+    given-names: Xiaoxiao
+    affiliation: University of Bristol
+    website: https://zhouyixiaoxiao.com/
+repository-code: https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter
+url: https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter
+license: MIT
+keywords:
+  - apple-silicon
+  - macos
+  - media-workers
+  - llama-server
+  - comfyui-mps
+  - memory-admission
+  - watchdog
+  - sqlite
+  - python
+  - orchestration
+abstract: "A production-oriented Python coordinator for local language-model and media workers, with memory admission, durable job state, switching locks, and watchdogs."
