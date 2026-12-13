@@ -1,0 +1,30 @@
+{
+  "active_profile": "large-llm-gguf",
+  "state_dir": "~/.local/state/apple-silicon-media-arbiter",
+  "memory_json_path": "~/.local/state/apple-silicon-memory-governor/live_memory.json",
+  "soft_target_gb": 94.0,
+  "hard_cap_gb": 102.0,
+  "backends": {
+    "llm_api": "http://127.0.0.1:18080",
+    "comfy_api": "http://127.0.0.1:18188",
+    "audio_api": "http://127.0.0.1:18190"
+  },
+  "profiles": {
+    "large-llm-gguf": {
+      "model_name": "large-moe-gguf",
+      "model_dir": "models/large-moe-gguf",
+      "required_files": [
+        "model.gguf"
+      ],
+      "commit_floor_gb": 69.0
+    },
+    "compact-llm-gguf": {
+      "model_name": "compact-moe-gguf",
+      "model_dir": "models/compact-moe-gguf",
+      "required_files": [
+        "model.gguf"
+      ],
+      "commit_floor_gb": 28.0
+    }
+  }
+}

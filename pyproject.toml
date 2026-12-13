@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta:__legacy__"
+
+[project]
+name = "apple-silicon-media-arbiter"
+version = "0.1.0"
+description = "Fail-closed memory arbitration and transactional media coordination"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+asma-arbiter = "apple_silicon_media_arbiter.arbiter:main"
+asma-watchdog = "apple_silicon_media_arbiter.watchdog:main"
+asma-switch = "apple_silicon_media_arbiter.switcher:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

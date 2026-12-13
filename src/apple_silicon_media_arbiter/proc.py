@@ -1,0 +1,92 @@
+"""Safe, byte-oriented process and HTTP primitives."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import urllib.error
+import urllib.request
+from typing import Any, Mapping, Optional, Sequence
+
+
+def run_bytes(cmd: Sequence[str], timeout: float = 2.0,
+              env: Optional[Mapping[str, str]] = None) -> tuple[int, str, str]:
+    """Run *cmd* without universal text mode and decode output safely."""
+    try:
+        completed = subprocess.run(list(cmd), capture_output=True, text=False,
+                                  timeout=timeout, check=False, env=env)
+        stdout = (completed.stdout or b"").decode("utf-8", "replace")
+        stderr = (completed.stderr or b"").decode("utf-8", "replace")
+        return completed.returncode, stdout, stderr
+    except subprocess.TimeoutExpired as exc:
+        return int(getattr(os, "EX_TEMPFAIL", 75)), "", str(exc)
+    except OSError as exc:
+        return int(getattr(os, "EX_OSERR", 71)), "", str(exc)
+
+
+def pid_alive(pid: int) -> bool:
+    """Return whether a process exists, treating permission as existence."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OverflowError, OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def parse_ps_cputime(raw: str) -> Optional[float]:
+    """Parse ps TIME values in ``SS``, ``MM:SS`` or ``HH:MM:SS`` forms."""
+    value = raw.strip()
+    if not value:
+        return None
+    days = 0.0
+    if "-" in value:
+        day_part, value = value.split("-", 1)
+        try:
+            days = float(day_part) * 86400.0
+        except ValueError:
+            return None
+    parts = value.split(":")
+    try:
+        numbers = [float(part) for part in parts]
+    except ValueError:
+        return None
+    if len(numbers) == 1:
+        return days + numbers[0]
+    if len(numbers) == 2:
+        return days + numbers[0] * 60.0 + numbers[1]
+    if len(numbers) == 3:
+        return days + numbers[0] * 3600.0 + numbers[1] * 60.0 + numbers[2]
+    return None
+
+
+def process_cpu_seconds(pid: int) -> Optional[float]:
+    """Read process CPU time using portable ``ps`` output."""
+    if pid <= 0:
+        return None
+    rc, out, _ = run_bytes(["ps", "-o", "time=", "-p", str(pid)], timeout=2.0)
+    if rc != 0:
+        return None
+    return parse_ps_cputime(out)
+
+
+def http_json(url: str, method: str = "GET", payload: Any = None,
+              timeout: float = 10.0) -> Any:
+    """Perform a JSON HTTP request using only the standard library."""
+    body = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=body, headers=headers,
+                                     method=method.upper())
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read()
+    if not raw:
+        return {}
+    return json.loads(raw.decode("utf-8"))
