@@ -79,7 +79,7 @@ Copy [`examples/config.example.json`](examples/config.example.json) to `~/.asma/
 | `llm.yield_policy` | `auto`: stop the server only after three idle polls. `force`: stop it even if busy. `none`: never stop it |
 | `llm.start_timeout_sec`, `llm.stop_timeout_sec` | how long the server may take to become healthy (300 seconds) and to stop (60 seconds) |
 | `comfy.url` | ComfyUI's address |
-| `memory.settle_sec` | how long to wait for memory to be freed, and for ComfyUI to stop a cancelled workflow (30 seconds) |
+| `memory.settle_sec` | how long to wait for memory to be freed, for new memory data, and for ComfyUI to stop a cancelled workflow (30 seconds). Keep it well above the interval at which your telemetry is updated |
 
 If there is no `slots_url`, or it cannot be read, `auto` does not stop the server. Use `force` for servers without such an endpoint.
 
@@ -93,7 +93,7 @@ asma-arbiter run
 asma-arbiter recover
 ```
 
-`run` works through the queue and exits. For each job it checks memory, then asks ComfyUI to unload models, then stops the model server, and goes only as far as needed. If the model server is loading, `run` waits for it first, because memory data does not show the model yet. It does not stop the server if that would free too little for the job, if the server might not fit again afterwards, or while memory pressure is too high to start anything. At the end it starts the model server again if it had stopped it. If a job still does not fit, it stays queued and `run` exits 1. A job is stopped after 30 minutes (`--kind image`), 1 hour (`audio`) or 4 hours (`video`).
+`run` works through the queue and exits. For each job it checks memory, then asks ComfyUI to unload models, then stops the model server, and goes only as far as needed. If the model server is loading, `run` first waits for it, up to `llm.start_timeout_sec`, because memory data does not show the model yet; if it is still loading then, the job stays queued. It does not stop the server if that would free too little for the job, if the server might not fit again afterwards, or while memory pressure is too high to start anything. At the end it starts the model server again if it had stopped it. If a job still does not fit, it stays queued and `run` exits 1. A job is stopped after 30 minutes (`--kind image`), 1 hour (`audio`) or 4 hours (`video`).
 
 ### If something is interrupted
 
@@ -119,7 +119,7 @@ asma-switch use small
 
 `asma-switch use` stops the server and starts it with another entry of `profiles`; a profile can have its own `start` and `memory_gb`. A model that can never fit is refused before anything is stopped, and so is every switch while memory cannot be read or memory pressure is too high. If the new model does not fit at the moment or does not become healthy, it goes back to the previous one. It does not wait for the server to be idle. The choice is written to the config file, and if the switch is interrupted, `asma-arbiter recover` starts the profile named there.
 
-All three commands take `--config` (or `ASMA_CONFIG`) and `--state-dir` (or `ASMA_STATE_DIR`). They share one lock as long as they use the same state directory, by default the directory of the config file. So always name the config file by the same path, not once directly and once through a symbolic link, and give `--state-dir` as an absolute path.
+All three commands take `--config` (or `ASMA_CONFIG`) and `--state-dir` (or `ASMA_STATE_DIR`). They share one lock as long as they use the same state directory, by default the directory of the config file. So always name the config file by the same path, not once directly and once through a symbolic link, and give `--state-dir` as an absolute path. A relative `ASMA_STATE_DIR` is rejected.
 
 ## Development
 

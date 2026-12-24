@@ -182,7 +182,8 @@ class MediaArbiter:
         """Bring a yield left by a dead process to a known state.
 
         Call with the lock held. Returns True if the model server is stopped
-        and still has to be started again.
+        and still has to be started again. Raises RuntimeError, and leaves a
+        server that answers as it is, if it could not be started again now.
         """
         if not self.yield_path.exists():
             return False
@@ -197,6 +198,9 @@ class MediaArbiter:
             # the next start cannot load the model a second time.
             if self._stop_llm is None:
                 raise RuntimeError("stop_llm is not configured")
+            why = undecidable(self.monitor.read(), self.limits)
+            if why is not None and status not in {"down", "failed"}:
+                raise RuntimeError(f"{why}, so the model server was left as it is")
             self._stop_llm()
             self.mark("yielded", str(marker.get("reason", "recovered")))
         return True

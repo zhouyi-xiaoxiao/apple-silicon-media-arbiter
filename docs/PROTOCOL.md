@@ -20,6 +20,8 @@ Present from just before the model server is stopped until it is healthy again. 
 | `yielded` | once nothing listens any more | starts the server |
 | `restoring` | before the start command | if the server is healthy, nothing; otherwise stops it and starts it again |
 
+Recovery does not stop a server that still answers while memory cannot be read or memory pressure is too high to start it again. It reports that and leaves the file in place.
+
 It is written with a temporary file, `fsync`, rename and `fsync` of the directory, and removed after the server is healthy and before the lock is released. A profile switch writes `stopping` before it changes `active_profile` in the config file, so recovery starts whichever profile the file names.
 
 ## `jobs.db`

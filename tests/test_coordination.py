@@ -317,7 +317,6 @@ class JobTests(TempCase):
         self.assertIn("does not fit", reason)
         self.assertNotIn("model server", reason)
 
-
     def model_server(self) -> Path:
         """Configure one that is stopped even if busy. The file shows that it was."""
         stopped = self.dir / "stopped"
@@ -336,6 +335,43 @@ class JobTests(TempCase):
                 self.assertEqual(report["jobs"][0]["status"], "queued", report)
                 self.assertIn(f"memory pressure is {pressure}", report["reason"])
                 self.assertFalse(stopped.exists() or (self.dir / "yield.json").exists())
+
+    def test_recovery_leaves_a_server_alone_that_it_could_not_start_again(self) -> None:
+        stopped, owed = self.model_server(), self.dir / "yield.json"
+        self.unanswered, self.errors = ("http",), iter([KeyboardInterrupt()])
+        with self.assertRaises(KeyboardInterrupt):  # leaves a workflow in ComfyUI
+            JobRunner(self.config, self.store).run()
+        self.unanswered = ()
+
+        def loading(url, *args, **options):
+            if url.endswith("/health"):
+                raise urllib.error.HTTPError(url, 503, "loading", {}, None)
+            return self.comfyui(url, *args, **options)
+        for state, answer in (("restoring", loading), ("stopping", loading),
+                              ("stopping", self.comfyui)):
+            for pressure in HIGH_PRESSURE:
+                with self.subTest(state, pressure=pressure, loading=answer is loading), \
+                        patch.object(services, "http_json", answer):
+                    owed.write_text(json.dumps({"state": state}))
+                    self.memory = PlentyOfMemory(pressure)
+                    report = JobRunner(self.config, self.store).recover()
+                    self.assertEqual((report["ok"], report["llm"]), (False, "not_restored"))
+                    self.assertIn(f"memory pressure is {pressure}", report["llm_reason"])
+                    self.assertFalse(stopped.exists())
+                    self.assertTrue(owed.exists())
+                    self.assertEqual(self.running, [], "the workflow was not cancelled")
+        self.memory = PlentyOfMemory()
+        owed.write_text(json.dumps({"state": "restoring"}))
+        self.assertTrue(JobRunner(self.config, self.store).recover()["ok"])
+        self.assertFalse(owed.exists())
+
+    def test_model_server_is_not_stopped_because_of_old_memory_data(self) -> None:
+        stopped = self.model_server()
+        self.memory = PlentyOfMemory(age_sec=5)
+        report = JobRunner(self.config, self.store).run()
+        self.assertEqual(report["jobs"][0]["status"], "queued", report)
+        self.assertIn("no memory data newer", report["reason"])
+        self.assertFalse(stopped.exists())
 
     def test_waits_for_a_lock_that_is_released_a_moment_later(self) -> None:
         # A command that was being started when its arbiter was killed can hold the

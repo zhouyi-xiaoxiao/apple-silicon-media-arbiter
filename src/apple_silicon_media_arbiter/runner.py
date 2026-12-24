@@ -65,8 +65,9 @@ class JobRunner:
             with self.arbiter.exclusive(reason, retry_sec=LOCK_WAIT_SEC):
                 self._changed_at = time.time()
                 try:
-                    self._llm_stopped = self._settle()
+                    # First, because a workflow that still runs in ComfyUI takes memory.
                     self._recover_jobs(report["recovered_jobs"])
+                    self._llm_stopped = self._settle()
                     if max_jobs is not None:
                         self._drain(report, max_jobs)
                 except ServiceError as exc:
@@ -121,7 +122,12 @@ class JobRunner:
         if self.llm is None or self.llm.config.missing_for_control():
             raise ServiceError("a model server restart is owed, but the llm section of the "
                                "config is incomplete")
-        return self.arbiter.settle_interrupted_yield()
+        try:
+            return self.arbiter.settle_interrupted_yield()
+        except ServiceError:
+            raise
+        except RuntimeError as exc:
+            raise ServiceError(str(exc)) from exc
 
     def _restore(self, report: dict[str, Any]) -> None:
         """Start the model server again if a yield, ours or an older one, is open."""
@@ -233,6 +239,10 @@ class JobRunner:
         now = self.arbiter.monitor.read()
         if limits is None or undecidable(now, limits):
             return reason  # and the model server could not be started again either
+        if why_not(now) is None:
+            return None
+        if now.ts_epoch < self._changed_at:
+            return reason  # too old to decide whether the model server is in the way
         room = limits.hard_cap_gb - limits.overhead_gb
         used, model_gb = now.wired_projected_gb, self.llm.config.memory_gb or 0.0
         if used - model_gb + need_gb > room:
