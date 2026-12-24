@@ -107,11 +107,18 @@ class ComfyService:
                                    inactivity_sec=float("inf"), **options)
 
     def reachable(self) -> bool:
-        try:
-            http_json(f"{self.config.url}/queue", timeout=5)
-            return True
-        except (OSError, ValueError):
-            return False
+        """Whether ComfyUI answers. Slow is not absent: it may be loading a model."""
+        for attempt in range(3):
+            try:
+                http_json(f"{self.config.url}/queue", timeout=10)
+                return True
+            except ValueError:
+                return False
+            except OSError as exc:
+                if refused(exc):
+                    return False
+                time.sleep(attempt)
+        return False
 
     def free(self) -> None:
         """Ask ComfyUI to unload its models; it does so once it is idle."""

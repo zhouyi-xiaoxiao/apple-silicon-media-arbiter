@@ -14,9 +14,9 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
-from apple_silicon_media_arbiter import comfy_watchdog, watchdog
+from apple_silicon_media_arbiter import comfy_watchdog, services, watchdog
 from apple_silicon_media_arbiter.comfy_watchdog import ComfyWorkflowRunner, WorkflowFailed
-from apple_silicon_media_arbiter.config import ArbiterConfig
+from apple_silicon_media_arbiter.config import ArbiterConfig, ComfyConfig
 from apple_silicon_media_arbiter.lockfile import (SwitchLockCoordinator, lock_is_held,
                                                   read_marker)
 from apple_silicon_media_arbiter.memory import MemoryLimits, MemorySnapshot
@@ -144,6 +144,18 @@ class ComfyClientTests(unittest.TestCase):
         with patch.object(comfy_watchdog, "http_json", side_effect=fake):
             ComfyWorkflowRunner("http://127.0.0.1:9", None).cancel_prompt("mine")
         self.assertEqual(posted, ["queue"])
+
+
+class ComfyReachableTests(unittest.TestCase):
+    def reachable(self, *answers) -> bool:
+        with patch.object(services, "http_json", side_effect=answers), \
+                patch.object(services.time, "sleep"):
+            return services.ComfyService(ComfyConfig("http://127.0.0.1:9")).reachable()
+
+    def test_silence_is_retried_but_a_refused_connection_is_not(self) -> None:
+        self.assertTrue(self.reachable(TimeoutError(), ConnectionResetError(), {}))
+        self.assertFalse(self.reachable(TimeoutError(), TimeoutError(), TimeoutError()))
+        self.assertFalse(self.reachable(urllib.error.URLError(ConnectionRefusedError()), {}))
 
 
 class SharedLockTests(TempCase):
