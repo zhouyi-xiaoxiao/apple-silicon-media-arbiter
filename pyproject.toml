@@ -4,10 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "apple-silicon-media-arbiter"
-version = "0.1.0"
-description = "Fail-closed memory arbitration and transactional media coordination"
+dynamic = ["version"]
+description = "Check whether a job fits in an Apple Silicon Mac's memory, and take turns between a local model server and ComfyUI"
+readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter"
+Changelog = "https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter/blob/main/CHANGELOG.md"
 
 [project.scripts]
 asma-arbiter = "apple_silicon_media_arbiter.arbiter:main"
@@ -16,3 +21,6 @@ asma-switch = "apple_silicon_media_arbiter.switcher:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "apple_silicon_media_arbiter.__version__" }

@@ -1,34 +1,9 @@
 # Apple Silicon Media Arbiter
 
-> A production-oriented Python coordinator for local language-model and media workers, with memory admission, durable job state, switching locks, and watchdogs.
+> Python command-line tool that checks whether a memory request fits on an Apple Silicon Mac, and runs queued ComfyUI jobs by stopping and restarting a local model server around them. Early version, tested against fake services.
 
-## Overview
-
-- Repository: https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter
-- Author: Zhouyi Xiaoxiao, University of Bristol
-- Portfolio: https://zhouyixiaoxiao.com/
-- License: MIT
-
-## Start here
-
-Read `README.md` for the project scope, installation, usage, and limitations.
-
-## Source and verification
-
-- Source tree: https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter/tree/main
-- Issues: https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter/issues
-- Citation metadata: `CITATION.cff`
-
-## Questions
-
-The README contains an answer-first FAQ grounded in the repository's source and tests.
-
-## Related
-
-- https://github.com/zhouyi-xiaoxiao/apple-silicon-memory-governor
-- https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter
-- https://github.com/zhouyi-xiaoxiao/CatchMouse
-- https://github.com/zhouyi-xiaoxiao/atlas-claude-tab
-- https://github.com/zhouyi-xiaoxiao/pro-agent-bridge
-- https://github.com/zhouyi-xiaoxiao/codex-skills-public-collection
-- https://github.com/zhouyi-xiaoxiao
+- [README](README.md): installation, what works without configuration, commands, limits
+- [Protocol](docs/PROTOCOL.md): lock and state files
+- [Changelog](CHANGELOG.md): version 0.1.0 has a memory check that always says yes
+- [Example](examples/demo.py): the whole cycle in one command
+- [Companion](https://github.com/zhouyi-xiaoxiao/apple-silicon-memory-governor): publishes the memory telemetry this tool reads

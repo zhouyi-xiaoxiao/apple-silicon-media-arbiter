@@ -3,10 +3,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import signal
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Mapping, Optional, Sequence
 
@@ -75,6 +74,19 @@ def process_cpu_seconds(pid: int) -> Optional[float]:
     return parse_ps_cputime(out)
 
 
+def refused(exc: BaseException) -> bool:
+    """True only if nothing is listening, as opposed to not answering."""
+    return isinstance(getattr(exc, "reason", exc), ConnectionRefusedError)
+
+
+def _opener(url: str) -> urllib.request.OpenerDirector:
+    """Talk to this machine directly, even when a proxy is configured."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host == "localhost" or host == "::1" or host.startswith("127."):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
+
+
 def http_json(url: str, method: str = "GET", payload: Any = None,
               timeout: float = 10.0) -> Any:
     """Perform a JSON HTTP request using only the standard library."""
@@ -85,7 +97,7 @@ def http_json(url: str, method: str = "GET", payload: Any = None,
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=body, headers=headers,
                                      method=method.upper())
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _opener(url).open(request, timeout=timeout) as response:
         raw = response.read()
     if not raw:
         return {}

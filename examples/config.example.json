@@ -1,30 +1,29 @@
 {
-  "active_profile": "large-llm-gguf",
-  "state_dir": "~/.local/state/apple-silicon-media-arbiter",
-  "memory_json_path": "~/.local/state/apple-silicon-memory-governor/live_memory.json",
-  "soft_target_gb": 94.0,
-  "hard_cap_gb": 102.0,
-  "backends": {
-    "llm_api": "http://127.0.0.1:18080",
-    "comfy_api": "http://127.0.0.1:18188",
-    "audio_api": "http://127.0.0.1:18190"
+  "state_dir": "~/.asma",
+  "memory": {
+    "overhead_gb": 3,
+    "settle_sec": 10
   },
+  "llm": {
+    "health_url": "http://127.0.0.1:8080/health",
+    "slots_url": "http://127.0.0.1:8080/slots",
+    "start": ["/path/to/your/start-model-server"],
+    "stop": ["/path/to/your/stop-model-server"],
+    "memory_gb": 40,
+    "yield_policy": "auto"
+  },
+  "comfy": {
+    "url": "http://127.0.0.1:8188"
+  },
+  "active_profile": "large",
   "profiles": {
-    "large-llm-gguf": {
-      "model_name": "large-moe-gguf",
-      "model_dir": "models/large-moe-gguf",
-      "required_files": [
-        "model.gguf"
-      ],
-      "commit_floor_gb": 69.0
+    "large": {
+      "memory_gb": 40,
+      "start": ["/path/to/your/start-model-server", "large.gguf"]
     },
-    "compact-llm-gguf": {
-      "model_name": "compact-moe-gguf",
-      "model_dir": "models/compact-moe-gguf",
-      "required_files": [
-        "model.gguf"
-      ],
-      "commit_floor_gb": 28.0
+    "small": {
+      "memory_gb": 12,
+      "start": ["/path/to/your/start-model-server", "small.gguf"]
     }
   }
 }

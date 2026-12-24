@@ -27,12 +27,23 @@ class SQLiteJobStore:
           client TEXT NOT NULL, dedupe_key TEXT NOT NULL, status TEXT NOT NULL,
           progress REAL NOT NULL DEFAULT 0, eta_sec REAL, params_json TEXT NOT NULL,
           artifacts_json TEXT NOT NULL DEFAULT '[]', text_out TEXT NOT NULL DEFAULT '',
-          error_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL
+          error_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0, prompt_id TEXT
         )
         """)
+        self._add_column("attempts INTEGER NOT NULL DEFAULT 0")
+        self._add_column("prompt_id TEXT")
         self._connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(status, created_at)")
         self._connection.execute("CREATE INDEX IF NOT EXISTS idx_jobs_dedupe ON jobs(dedupe_key, created_at)")
         self._connection.commit()
+
+    def _add_column(self, definition: str) -> None:
+        """Bring a database written by 0.1.0 up to date."""
+        try:
+            self._connection.execute(f"ALTER TABLE jobs ADD COLUMN {definition}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc):
+                raise
 
     def close(self) -> None:
         self._connection.close()
@@ -40,7 +51,8 @@ class SQLiteJobStore:
     def enqueue(self, kind: str, model: str, client: str, dedupe_key: str,
                 params: dict[str, Any], window_sec: float = 600.0) -> dict[str, Any]:
         now = time.time()
-        with self._lock:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
             row = self._connection.execute(
                 "SELECT * FROM jobs WHERE dedupe_key=? AND created_at>=? "
                 "AND status NOT IN ('failed', 'cancelled') ORDER BY created_at DESC LIMIT 1",
@@ -52,7 +64,6 @@ class SQLiteJobStore:
                 "INSERT INTO jobs(id,kind,model,client,dedupe_key,status,params_json,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,'queued',?,?,?)",
                 (jid, kind, model, client, dedupe_key, json.dumps(params), now, now))
-            self._connection.commit()
             return self.get(jid) or {}
 
     def get(self, jid: str) -> Optional[dict[str, Any]]:
@@ -64,12 +75,14 @@ class SQLiteJobStore:
             current = self.get(jid)
             if current is None:
                 return False
-            if preserve_cancelled and current["status"] == "cancelled":
-                fields.pop("status", None)
             if not fields:
                 return True
             fields.setdefault("updated_at", time.time())
-            columns = ", ".join(f"{key}=?" for key in fields)
+            # Decided inside the UPDATE, so a cancel from another process that
+            # lands at this moment is not overwritten.
+            columns = ", ".join(
+                "status=CASE WHEN status='cancelled' THEN status ELSE ? END"
+                if key == "status" and preserve_cancelled else f"{key}=?" for key in fields)
             values = [json.dumps(value) if isinstance(value, (dict, list)) else value
                       for value in fields.values()]
             values.append(jid)
@@ -78,7 +91,36 @@ class SQLiteJobStore:
             return True
 
     def cancel(self, jid: str) -> bool:
-        return self.update(jid, status="cancelled")
+        """Cancel a job that has not finished yet."""
+        with self._lock:
+            changed = self._connection.execute(
+                "UPDATE jobs SET status='cancelled',updated_at=? "
+                "WHERE id=? AND status IN ('queued','running')", (time.time(), jid))
+            self._connection.commit()
+            return changed.rowcount > 0
+
+    def is_cancelled(self, jid: str) -> bool:
+        job = self.get(jid)
+        return job is not None and job["status"] == "cancelled"
+
+    def unfinished(self) -> list[dict[str, Any]]:
+        """Jobs that somebody was working on, including cancels not yet carried out."""
+        rows = self._connection.execute(
+            "SELECT * FROM jobs WHERE status='running' "
+            "OR (status='cancelled' AND prompt_id IS NOT NULL)").fetchall()
+        return [dict(row) for row in rows]
+
+    def counts(self) -> dict[str, int]:
+        rows = self._connection.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status")
+        return {row[0]: row[1] for row in rows}
+
+    def put_back(self, jid: str, count_attempt: bool = True) -> None:
+        """Return a claimed job to the queue, unless it was cancelled meanwhile."""
+        with self._lock:
+            self._connection.execute(
+                "UPDATE jobs SET status='queued',prompt_id=NULL,updated_at=?,attempts=attempts-? "
+                "WHERE id=? AND status='running'", (time.time(), 0 if count_attempt else 1, jid))
+            self._connection.commit()
 
     def next_queued(self) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -86,7 +128,7 @@ class SQLiteJobStore:
             if row is None:
                 return None
             changed = self._connection.execute(
-                "UPDATE jobs SET status='running',updated_at=? WHERE id=? AND status='queued'",
+                "UPDATE jobs SET status='running',attempts=attempts+1,updated_at=? WHERE id=? AND status='queued'",
                 (time.time(), row["id"]))
             self._connection.commit()
             return self.get(row["id"]) if changed.rowcount else None

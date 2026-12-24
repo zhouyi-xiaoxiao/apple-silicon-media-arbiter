@@ -10,6 +10,7 @@ authors:
 repository-code: https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter
 url: https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter
 license: MIT
+version: 0.2.0
 keywords:
   - apple-silicon
   - macos
@@ -21,4 +22,4 @@ keywords:
   - sqlite
   - python
   - orchestration
-abstract: "A production-oriented Python coordinator for local language-model and media workers, with memory admission, durable job state, switching locks, and watchdogs."
+abstract: "A Python command-line tool that checks whether a memory request fits on an Apple Silicon Mac, and runs queued ComfyUI jobs by stopping and restarting a local model server around them."

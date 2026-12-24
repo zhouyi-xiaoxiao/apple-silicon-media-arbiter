@@ -1,7 +1,31 @@
 # Coordination protocol
 
-`model_switch.lock` is a persistent inode opened with `a+` and exclusively flocked. The owner writes a marker containing `owner_pid`, `started_at`, `heartbeat_at`, `state`, and `reason`. Heartbeats are valid for 60 seconds and transactions expire after two hours. The inode is never unlinked.
+All files are in the state directory: `--state-dir`, `ASMA_STATE_DIR`, `state_dir` in the config file, or else the directory of the config file (`~/.asma` by default).
 
-`yield.json` records cooperative LLM yield with the same owner and heartbeat fields. A released marker is written and fsynced before `LOCK_UN` and close. Transaction states are `prepared`, `stopping`, `started`, `verified`, `rolling_back`, `rolled_back`, and `degraded`.
+## `model_switch.lock`
 
-Memory admission is fail-closed. Governor Schema-v2 data must set `telemetry_valid`, contain a finite fresh `wired_projected_gb`, and be at most ten seconds old. Direct probes use `vm_stat`, Metal allocation, and pressure self-probe. If both paths fail, `readable=false` and projected wired memory is positive infinity.
+Whoever holds an exclusive `flock` on this file may stop or start the model server and run jobs. The file is never unlinked or replaced, because a lock on a deleted inode excludes nobody.
+
+The holder keeps a JSON marker in the file with `owner_pid`, `owner`, `reason`, `state`, `started_at`, `heartbeat_at` and `"protocol": "flock"`. It is rewritten every two seconds, in place, in one write padded with spaces, so readers never see a partial document. The marker is information. The `flock` is the lock: when the holder dies, the kernel releases it, and the marker it leaves behind has no effect.
+
+Programs that write a marker without holding the `flock` are respected too, if the marker has no `protocol` field, its `owner_pid` is alive and its `heartbeat_at` is less than 60 seconds old.
+
+## `yield.json`
+
+Present if and only if the model server was stopped and has to be started again. Fields: `state`, `reason`, `owner_pid`, `started_at`, `heartbeat_at`.
+
+| `state` | written | what recovery does if the owner died here |
+| --- | --- | --- |
+| `stopping` | before the stop command | runs the stop command again, then starts the server |
+| `yielded` | once nothing listens any more | starts the server |
+| `restoring` | before the start command | if the server is healthy, nothing; otherwise stops it and starts it again |
+
+It is written with a temporary file, `fsync`, rename and `fsync` of the directory, and removed after the server is healthy and before the lock is released.
+
+## `jobs.db`
+
+SQLite in WAL mode. Jobs are `queued`, `running`, `done`, `failed` or `cancelled`. Only the lock holder sets `running`, so the next holder knows that any `running` job was abandoned. It cancels the job's ComfyUI prompt, takes over the result if ComfyUI had finished it, and otherwise queues the job again, up to `max_attempts` starts.
+
+## Memory data
+
+A telemetry file is used if `telemetry_valid` is `true`, `schema_version` is 2 or absent, `gpu_valid` is `true` or absent, `wired_projected_gb` is a finite number above zero, and `ts_epoch` (or `ts_utc`) is at most ten seconds old and not in the future. The direct probe needs `vm_stat`, `ioreg` and the kernel's pressure level; if one of them fails, there is no reading. Without a reading nothing is admitted.

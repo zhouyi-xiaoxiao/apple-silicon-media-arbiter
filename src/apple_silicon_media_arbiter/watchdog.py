@@ -3,42 +3,62 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import sys
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any, Optional
 
-from .lockfile import is_active_marker, atomic_write_json
-from .proc import http_json, process_cpu_seconds, run_bytes
+from .config import (ArbiterConfig, ConfigError, default_state_dir, named_config,
+                     resolve_state_dir)
+from .lockfile import (LockBusy, atomic_write_json, is_active_marker, lock_is_held,
+                       read_marker)
+from .proc import http_json, process_cpu_seconds, refused
+
+
+DEFAULT_HEALTH_URL = "http://127.0.0.1:8080/health"  # llama-server's default port
 
 
 class LLMWatchdog:
-    """Bounded health watchdog with half-open restart circuit breaker."""
+    """Bounded health watchdog with half-open restart circuit breaker.
 
-    def __init__(self, config: Optional[Path] = None) -> None:
-        self.config = Path(config or Path.home() / ".asma" / "watchdog.json")
-        self.state_path = self.config.with_name("watchdog_state.json")
-        self.switch_lock = self.config.with_name("model_switch.lock")
-        self.yield_path = self.config.with_name("yield.json")
+    It restarts the server only through ``llm.start`` and ``llm.stop`` from the
+    config file. Without them it reports what it sees and does nothing.
+    """
+
+    # A server that answers slowly gets this many chances; one that refuses
+    # connections is restarted at once.
+    MAX_SILENT_PROBES = 3
+
+    def __init__(self, config: Optional[Path] = None, state_dir: Optional[Path] = None) -> None:
+        self.config = named_config(config) or default_state_dir() / "config.json"
+        self.settings: Optional[ArbiterConfig] = None
+        if self.config.exists():
+            self.settings = ArbiterConfig.load(self.config, state_dir=state_dir)
+            self.state_dir = self.settings.state_dir
+        else:
+            self.state_dir = resolve_state_dir(self.config, {}, state_dir)
+        self.state_path = self.state_dir / "watchdog_state.json"
+        self.switch_lock = self.state_dir / "model_switch.lock"
+        self.yield_path = self.state_dir / "yield.json"
         self.state = self._load()
 
     def _load(self) -> dict[str, Any]:
         try:
             return json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return {"restart_timestamps": [], "consecutive_fails": 0}
 
     def _save(self) -> None:
         atomic_write_json(self.state_path, self.state)
 
     def coordination_state(self) -> Optional[str]:
+        # The flock counts, not the age of the marker: a long video job is still
+        # an active yield after two hours, and so is one on a machine that slept.
         now = time.time()
-        if is_active_marker(self.switch_lock, now, 60, 7200):
-            try:
-                marker = json.loads(self.switch_lock.read_text(encoding="utf-8"))
-                return "yielded" if marker.get("reason") == "yield_llm" else "switching"
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                return "switching"
+        if lock_is_held(self.switch_lock) or is_active_marker(self.switch_lock, now, 60, 7200):
+            marker = read_marker(self.switch_lock) or {}
+            return "yielded" if marker.get("reason") in {"yield_llm", "media_run"} else "switching"
         if is_active_marker(self.yield_path, now, 120, 7200):
             return "yielded"
         return None
@@ -57,9 +77,18 @@ class LLMWatchdog:
             return False
         return decoded > 0 and current - previous_cpu < min_cpu_delta
 
-    def probe(self, health_url: str = "http://127.0.0.1:18080/health") -> dict[str, Any]:
+    def probe(self, health_url: Optional[str] = None) -> dict[str, Any]:
+        if health_url is None:
+            llm = self.settings.llm if self.settings else None
+            health_url = llm.health_url if llm else DEFAULT_HEALTH_URL
         try:
-            data = http_json(health_url, timeout=10)
+            try:
+                data = http_json(health_url, timeout=10)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 503:
+                    raise
+                data = {"status": "loading"}  # llama-server, while it reads the model
+            data = data if isinstance(data, dict) else {}
             if data.get("status") == "loading" or data.get("status") == 503:
                 since = float(self.state.get("loading_since") or time.time())
                 self.state["loading_since"] = since
@@ -72,12 +101,12 @@ class LLMWatchdog:
             self.state["degraded"] = False
             self.state["next_retry"] = 0.0
             self._save()
-            return {"healthy": data.get("status") == "ok"}
+            return {"healthy": data.get("status", "ok") == "ok"}
         except Exception as exc:
             self.state.pop("loading_since", None)
             self.state["consecutive_fails"] = int(self.state.get("consecutive_fails", 0)) + 1
             self._save()
-            return {"healthy": False, "reason": str(exc)}
+            return {"healthy": False, "down": refused(exc), "reason": str(exc)}
 
     def restart_allowed(self) -> bool:
         now = time.time()
@@ -103,20 +132,62 @@ class LLMWatchdog:
         if coordination:
             return {"healthy": False, "state": coordination}
         result = self.probe()
-        if result.get("loading"):
+        if result.get("loading") or result.get("healthy"):
             return result
-        if not result.get("healthy") and self.coordination_state() is None and self.restart_allowed():
-            run_bytes(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/asma-llm"], timeout=10)
-            result["restarted"] = True
+        llm = self.settings.llm if self.settings else None
+        if llm is None or llm.missing_for_control():
+            result.update(restarted=False, restart_skipped="llm.start, llm.stop and "
+                          f"llm.memory_gb are not all set in {self.config.name}")
+            return result
+        if result.get("down") is False and self.state["consecutive_fails"] < self.MAX_SILENT_PROBES:
+            result.update(restarted=False, restart_skipped="waiting for more failed probes")
+            return result
+        return self._restart(result)
+
+    def _restart(self, result: dict[str, Any]) -> dict[str, Any]:
+        # Imported here so that plain probing does not need the services.
+        from .services import ServiceError, connect
+        assert self.settings is not None and self.settings.llm is not None
+        arbiter, llm, _ = connect(self.settings)
+        assert llm is not None
+        try:
+            # A yield or switch that began after the check above wins.
+            with arbiter.exclusive("watchdog_restart", retry_sec=0.5):
+                if llm.health()["healthy"]:
+                    return {"healthy": True}
+                if not self.restart_allowed():
+                    result.update(restarted=False, restart_skipped="too many restarts in an hour")
+                    return result
+                result["restarted"] = arbiter.restart(
+                    llm.config.start_timeout_sec, llm.config.memory_gb or 0.0,
+                    "watchdog", self.settings.settle_sec)
+                if result["restarted"]:
+                    return {"healthy": True, "restarted": True}
+                result["restart_failed"] = ("the model does not fit in memory now, or did "
+                                            "not become healthy")
+        except LockBusy:
+            return {"healthy": False, "state": "switching"}
+        except ServiceError as exc:
+            result.update(restarted=False, restart_failed=str(exc))
         return result
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="asma-watchdog")
-    parser.add_argument("--once", action="store_true")
-    parser.add_argument("--config", type=Path)
+    parser.add_argument("--once", action="store_true",
+                        help="probe and, if the server is down, restart it; "
+                        "without this option only probe")
+    parser.add_argument("--config", type=Path, help="JSON config (default: ~/.asma/config.json)")
+    parser.add_argument("--state-dir", type=Path)
     args = parser.parse_args(argv)
-    watchdog = LLMWatchdog(args.config)
+    try:
+        named = named_config(args.config)
+        if named and not named.exists():
+            raise ConfigError(f"config file not found: {named}")
+        watchdog = LLMWatchdog(args.config, args.state_dir)
+    except ConfigError as exc:
+        print(f"asma-watchdog: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(watchdog.run_once() if args.once else watchdog.probe(), indent=2))
     return 0
 
