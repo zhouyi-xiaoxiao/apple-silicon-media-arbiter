@@ -2,8 +2,9 @@
 
 They speak just enough of the real HTTP interfaces for demo.py and the tests.
 Memory use is made up: the fake governor publishes 1 GB, plus 2 GB while the
-fake model server runs, plus 1 GB while the fake ComfyUI holds a model. No
-model is loaded, and the machine's real memory is not looked at.
+fake model server runs, plus 1 GB while the fake ComfyUI holds a model, plus
+the number in the file other_gb, if there is one beside its own. No model is
+loaded, and the machine's real memory is not looked at.
 """
 from __future__ import annotations
 
@@ -180,11 +181,16 @@ def run_governor(path: Path, llm_port: int, comfy_port: int) -> None:
             used += 1.0 if call(comfy_port, "/fake/memory")["holds_model"] else 0.0
         except OSError:
             pass
+        try:
+            used += float((path.parent / "other_gb").read_text())
+        except (OSError, ValueError):
+            pass
         sequence += 1
         document = json.dumps({
             "schema_version": 2, "telemetry_valid": True, "gpu_valid": True,
             "ts_epoch": time.time(), "sample_seq": sequence, "wired_projected_gb": used,
-            "compressor_segment_pct": 0.0, "swap_used_gb": 0.0, "pressure_zone": "GREEN"})
+            "compressor_segment_pct": 0.0, "swap_used_gb": 0.0, "pressure_zone": "GREEN",
+            "vm_pressure": "NORMAL"})
         # One padded write in place, so a reader always sees a whole document.
         os.pwrite(output, document.ljust(511).encode() + b"\n", 0)
         time.sleep(0.1)

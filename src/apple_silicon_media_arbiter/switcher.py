@@ -11,6 +11,7 @@ from .arbiter import MediaArbiter
 from .config import ArbiterConfig, ConfigError, default_state_dir, named_config
 from .lockfile import LockBusy, atomic_write_json
 from .memory import MemoryLimits, MemoryMonitor
+from .proc import parse_json
 from .services import ServiceError, connect
 
 
@@ -39,11 +40,13 @@ class ProfileSwitcher:
 
     def config(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            data = parse_json(self.config_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ConfigError(f"cannot read config file {self.config_path}: {exc}") from None
-        if not isinstance(data, dict) or not isinstance(data.get("profiles", {}), dict):
-            raise ConfigError("the config file must contain an object with a profiles object")
+        if (not isinstance(data, dict) or not isinstance(data.get("profiles", {}), dict)
+                or not isinstance(data.get("active_profile") or "", str)):
+            raise ConfigError("the config file must contain an object, with profiles as an "
+                              "object and active_profile as a string")
         return data
 
     def list_profiles(self) -> dict[str, Any]:
@@ -51,75 +54,88 @@ class ProfileSwitcher:
         return {"active_profile": cfg.get("active_profile"), "profiles": cfg.get("profiles", {})}
 
     def use(self, profile: str, force: bool = False) -> dict[str, Any]:
-        cfg = self.config()
-        profiles = cfg.get("profiles", {})
-        if not isinstance(profiles.get(profile), dict):
-            return {"ok": False, "error": "target profile is missing", "code": "invalid"}
-        previous = cfg.get("active_profile")
-        if not force and previous and previous not in profiles:
-            return {"ok": False, "error": "previous profile is missing", "code": "invalid"}
-        settings = ArbiterConfig.load(self.config_path, state_dir=self.state_dir)
-        own_hooks = None not in (self.health, self.stop, self.start)
-        if own_hooks:
-            arbiter = MediaArbiter(
-                self.monitor or settings.monitor(), settings.state_dir,
-                limits=self.limits or settings.limits, llm_health=self.health,
-                stop_llm=self.stop, start_llm=lambda: self._start_active())
-        else:
-            arbiter, llm, _ = connect(settings)
-            missing = [name for name, value in (
-                ("llm", llm), ("llm.stop", llm and llm.config.stop),
-                (f"llm.start or profiles.{profile}.start",
-                 llm and (cfg["llm"].get("start") or profiles[profile].get("start")))) if not value]
-            if missing:
-                return {"ok": False, "error": f"not configured: {', '.join(missing)}",
-                        "code": "not_configured"}
-        if self._memory_gb(cfg, profile) is None:
-            return {"ok": False, "error": f"profiles.{profile}.memory_gb is not set",
-                    "code": "not_configured"}
-
-        def activate(name: str) -> bool:
-            # The choice is on disk before the old model stops, so recovery after
-            # a crash starts the chosen model.
-            cfg["active_profile"] = name
-            cfg["model_name"] = profiles[name].get("model_name", name)
-            atomic_write_json(self.config_path, cfg)
-            timeout, settle = 135.0, settings.settle_sec
-            if not own_hooks:
-                current = ArbiterConfig.load(self.config_path, state_dir=self.state_dir).llm
-                assert current is not None and llm is not None
-                llm.config, timeout = current, current.start_timeout_sec
-            return arbiter.restart(timeout, float(self._memory_gb(cfg, name) or 0.0),
-                                   "profile_switch", settle)
-
+        refusal = self._refusal(profile, force)
+        if refusal is not None:
+            return refusal
         try:
-            with arbiter.exclusive("profile_switch", self.retry_sec):
-                try:
-                    if activate(profile):
-                        return {"ok": True, "profile": profile, "state": "verified"}
-                    error = "the model does not fit in memory now, or did not become healthy"
-                except ServiceError as exc:
-                    error = str(exc)
-                if (previous in profiles and previous != profile
-                        and self._memory_gb(cfg, previous) is not None):
-                    try:
-                        if activate(previous):
-                            return {"ok": False, "error": error, "state": "rolled_back"}
-                    except ServiceError as exc:
-                        error = f"{error}; rollback: {exc}"
-                return {"ok": False, "error": error, "state": "degraded"}
+            with self._connect(profile)[0].exclusive("profile_switch", self.retry_sec):
+                # Whoever held the lock before may have changed the file.
+                return self._refusal(profile, force) or self._switch(profile)
         except LockBusy as exc:
             return {"ok": False, "error": str(exc), "code": "busy"}
 
-    def _start_active(self) -> None:
-        cfg = self.config()
-        assert self.start is not None
-        self.start(cfg["profiles"][cfg["active_profile"]])
+    def _connect(self, profile: str) -> tuple[MediaArbiter, ArbiterConfig, Optional[float]]:
+        """An arbiter and settings as if *profile* were active, and the memory it needs."""
+        settings = ArbiterConfig.load(self.config_path, state_dir=self.state_dir,
+                                      active_profile=profile)
+        entry, start = settings.profiles[profile], self.start
+        need_gb = entry["memory_gb"] or (settings.llm.memory_gb if settings.llm else None)
+        if self.health is None or self.stop is None or start is None:
+            return connect(settings)[0], settings, need_gb
+        return MediaArbiter(
+            self.monitor or settings.monitor(), settings.state_dir,
+            limits=self.limits or settings.limits, llm_health=self.health,
+            stop_llm=self.stop, start_llm=lambda: start(entry)), settings, need_gb
 
-    @staticmethod
-    def _memory_gb(cfg: dict[str, Any], profile: str) -> Optional[float]:
-        own = cfg["profiles"][profile].get("memory_gb")
-        return own if own is not None else (cfg.get("llm") or {}).get("memory_gb")
+    def _refusal(self, profile: str, force: bool) -> Optional[dict[str, Any]]:
+        """Whatever can be known to go wrong before anything is changed."""
+        def refuse(error: str, code: str) -> dict[str, Any]:
+            return {"ok": False, "error": error, "code": code}
+
+        cfg = self.config()
+        profiles, previous = cfg.get("profiles", {}), cfg.get("active_profile")
+        if not isinstance(profiles.get(profile), dict):
+            return refuse("target profile is missing", "invalid")
+        if not force and previous and previous not in profiles:
+            return refuse("previous profile is missing", "invalid")
+        arbiter, settings, need_gb = self._connect(profile)
+        missing = [] if need_gb is not None else [f"profiles.{profile}.memory_gb"]
+        if None in (self.health, self.stop, self.start):
+            missing = settings.llm.missing_for_control() if settings.llm else ["llm"]
+        if missing or need_gb is None:
+            return refuse(f"not configured: {', '.join(missing)} (start and memory_gb can be "
+                          "set for each profile)", "not_configured")
+        why = arbiter.why_not_restart(need_gb)
+        return refuse(f"{why}; the model server was left alone", "refused") if why else None
+
+    def _switch(self, profile: str) -> dict[str, Any]:
+        """Start the profile, or go back to the one that is active now."""
+        previous = self.config().get("active_profile")
+        error = self._activate(profile)
+        if error is None:
+            return {"ok": True, "profile": profile, "state": "verified"}
+        if previous != profile and previous in self.config()["profiles"]:
+            rollback_error = self._activate(previous)
+            if rollback_error is None:
+                return {"ok": False, "error": error, "state": "rolled_back"}
+            error = f"{error}; rollback: {rollback_error}"
+        return {"ok": False, "error": error, "state": "degraded"}
+
+    def _activate(self, profile: str) -> Optional[str]:
+        """Restart the model server with a profile. Returns what went wrong, or None."""
+        arbiter, settings, need_gb = self._connect(profile)
+        cfg = self.config()
+        cfg["active_profile"] = profile
+        cfg["model_name"] = cfg["profiles"][profile].get("model_name", profile)
+        # In this order, recovery after a crash starts whichever profile the file
+        # names at that moment.
+        owed = arbiter.yield_path.exists()
+        arbiter.mark("stopping", "profile_switch")
+        try:
+            atomic_write_json(self.config_path, cfg, pretty=True)
+        except OSError:
+            if not owed:
+                arbiter.clear_mark()  # nothing was stopped
+            raise
+        if need_gb is None:
+            return f"profiles.{profile}.memory_gb is not set"
+        try:
+            if arbiter.restart(settings.llm.start_timeout_sec if settings.llm else 135.0,
+                               need_gb, "profile_switch", settings.settle_sec):
+                return None
+        except ServiceError as exc:
+            return str(exc)
+        return "the model does not fit in memory now, or did not become healthy"
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -144,6 +160,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ConfigError as exc:
         print(f"asma-switch: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"asma-switch: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok", True) else (5 if result.get("code") == "busy" else 1)
 

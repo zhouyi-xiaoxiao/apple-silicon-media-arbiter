@@ -15,7 +15,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python-version: ["3.11", "3.12", "3.13"]
         include:
-          # Python 3.9 is not built for the newest Ubuntu image.
+          # Pinned: 3.9 is past its end of life and may be missing for newer images.
           - { os: ubuntu-24.04, python-version: "3.9" }
           - { os: macos-latest, python-version: "3.9" }
     runs-on: ${{ matrix.os }}

@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples"))
 
 from demo import Playground, wait_for  # noqa: E402
+from fake_services import call  # noqa: E402
 
 from apple_silicon_media_arbiter.lockfile import SwitchLockCoordinator  # noqa: E402
 
@@ -43,9 +44,10 @@ class ServiceCase(unittest.TestCase):
         self.assertFalse(state["llm_restart_owed"] or state["lock_held"], state)
         self.assertNotIn("running", state["jobs"])
 
-    def kill_run_when(self, what: str, condition) -> None:
+    def kill_run_when(self, what: str, condition, command=None) -> None:
         with tempfile.TemporaryFile() as output:
-            victim = subprocess.Popen(self.play.command("run"), stdout=output, stderr=output)
+            victim = subprocess.Popen(command or self.play.command("run"),
+                                      stdout=output, stderr=output)
 
             def reached() -> bool:
                 if victim.poll() is None:
@@ -82,6 +84,22 @@ class KillTests(ServiceCase):
         self.kill_in_state("restoring")
 
 
+class KilledSwitchTests(ServiceCase):
+    delay = 1.5
+
+    def configure(self, config: dict) -> None:
+        del config["comfy"]  # recovery works without one
+
+    def test_recover_starts_the_profile_that_was_chosen(self) -> None:
+        self.kill_run_when("the stop", lambda: self.yield_state() == "yielded", [
+            sys.executable, "-m", "apple_silicon_media_arbiter.switcher", "use", "small",
+            "--config", str(self.play.config_path)])
+        code, report = self.play.cli("recover")
+        self.assertEqual((code, report["llm"]), (0, "restored"), report)
+        self.assertEqual(json.loads(self.play.config_path.read_text())["active_profile"], "small")
+        self.assert_clean()
+
+
 class RecoverTests(ServiceCase):
     def test_recover_restores_without_running_jobs(self) -> None:
         job = self.play.enqueue(seconds=[600, 0.1])
@@ -104,14 +122,20 @@ class RecoverTests(ServiceCase):
 
 
 class RunTests(ServiceCase):
-    def test_sigterm_restores_before_exit(self) -> None:
+    def test_sigterm_and_a_closed_terminal_restore_before_exit(self) -> None:
         self.play.enqueue(seconds=600)
-        run = subprocess.Popen(self.play.command("run"), stdout=subprocess.DEVNULL)
-        wait_for("the workflow", lambda: "workflow started" in self.play.events())
-        run.terminate()
-        self.assertEqual(run.wait(timeout=120), 128 + signal.SIGTERM)
-        self.assertIn("workflow interrupted", self.play.events())
-        self.assert_clean()
+        for count, number in enumerate((signal.SIGTERM, signal.SIGHUP), start=1):
+            run = subprocess.Popen(
+                self.play.command("run"), stdout=subprocess.DEVNULL,
+                # As in a terminal, even if the tests themselves run under nohup.
+                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
+            self.addCleanup(run.kill)
+            wait_for("the workflow", lambda n=count: self.play.events().count(
+                "workflow started") == n)
+            run.send_signal(number)
+            self.assertEqual(run.wait(timeout=120), 128 + number)
+            self.assertEqual(self.play.events().count("workflow interrupted"), count)
+            self.assert_clean()
 
     def test_job_that_can_never_fit_does_not_stop_the_model_server(self) -> None:
         self.play.enqueue(seconds=0, need_gb=50)
@@ -151,15 +175,50 @@ class BusyModelServerTests(ServiceCase):
 
 
 class TightMemoryTests(ServiceCase):
+    need_gb, why = 1.5, "might not fit again"
+
     def configure(self, config: dict) -> None:
         config["memory"].update(hard_cap_gb=3.05, soft_target_gb=3.05)
 
-    def test_not_stopped_if_it_might_not_fit_again(self) -> None:
-        self.play.enqueue(seconds=0)
+    def test_model_server_is_not_stopped_in_vain(self) -> None:
+        self.play.enqueue(seconds=0, need_gb=self.need_gb)
         code, report = self.play.cli("run")
         self.assertEqual((code, report["jobs"][0]["status"]), (1, "queued"), report)
-        self.assertIn("might not fit again", report["reason"])
+        self.assertIn(self.why, report["reason"])
         self.assertNotIn("llm stopped", self.play.events())
+
+
+class UselessStopTests(TightMemoryTests):
+    # Even with the 2 GB of the model server back, 1 GB is in use.
+    need_gb, why = 2.5, "would free only about 2 GB"
+
+
+class NotRestoredTests(ServiceCase):
+    def configure(self, config: dict) -> None:
+        config["memory"]["settle_sec"] = 5
+
+    def test_reported_and_repaired_later_if_the_model_no_longer_fits(self) -> None:
+        self.play.enqueue(seconds=600)
+        run = subprocess.Popen(self.play.command("run"), stdout=subprocess.PIPE)
+        self.addCleanup(run.stdout.close)
+        wait_for("the workflow", lambda: "workflow started" in self.play.events())
+        other = self.play.dir / "other_gb"
+        other.write_text("1.5")
+        job = json.loads(self.play.memory_path.read_text())["sample_seq"]
+        wait_for("new memory data", lambda: json.loads(
+            self.play.memory_path.read_text())["sample_seq"] > job + 1)
+        _, state = self.play.cli("status")
+        self.assertTrue(state["llm_restart_owed"] and not state["needs_recovery"], state)
+        call(self.play.comfy_port, "/interrupt", {})  # the workflow fails
+        report = json.loads(run.communicate(timeout=120)[0])
+        self.assertEqual((run.returncode, report["llm"]), (1, "not_restored"), report)
+        self.assertIn("does not fit", report["llm_reason"])
+        self.assertTrue(self.play.cli("status")[1]["needs_recovery"])
+        self.assertEqual(self.play.cli("recover")[0], 1)
+        other.unlink()
+        code, report = self.play.cli("recover")
+        self.assertEqual((code, report["llm"]), (0, "restored"), report)
+        self.assert_clean()
 
 
 class WatchdogRestartTest(ServiceCase):

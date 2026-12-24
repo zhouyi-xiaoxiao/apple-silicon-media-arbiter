@@ -5,27 +5,33 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from .proc import pid_alive
+from .proc import parse_json, pid_alive
 
 
-def atomic_write_json(path: Path, value: Any) -> None:
-    """Write JSON durably beside *path*, then atomically replace it."""
-    path = Path(path)
+def atomic_write_json(path: Path, value: Any, pretty: bool = False) -> None:
+    """Write JSON durably beside *path*, then atomically replace it.
+
+    ``pretty`` is for files that people edit: it indents and keeps the order.
+    """
+    path = Path(os.path.realpath(path))  # replace the file, not a link to it
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, sort_keys=True,
-                      separators=(",", ":"))
+            json.dump(value, handle, ensure_ascii=False, sort_keys=not pretty,
+                      indent=2 if pretty else None, separators=None if pretty else (",", ":"))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        with contextlib.suppress(FileNotFoundError):
+            shutil.copymode(path, name)
         os.replace(name, path)
         fsync_directory(path.parent)
     finally:
@@ -34,7 +40,7 @@ def atomic_write_json(path: Path, value: Any) -> None:
 
 
 def fsync_directory(directory: Path) -> None:
-    """Make a rename or unlink in *directory* survive a power loss."""
+    """Flush a rename or unlink in *directory* to the disk."""
     with contextlib.suppress(OSError):
         fd = os.open(directory, os.O_RDONLY)
         try:
@@ -65,7 +71,7 @@ def lock_is_held(path: Path) -> bool:
 def read_marker(path: Path) -> Optional[dict[str, Any]]:
     """Return a marker file's content, or None if it is absent or malformed."""
     try:
-        marker = json.loads(Path(path).read_text(encoding="utf-8"))
+        marker = parse_json(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return marker if isinstance(marker, dict) else None
@@ -75,7 +81,7 @@ def is_active_marker(path: Path, now: float, hb_max_sec: float,
                      age_max_sec: float) -> bool:
     """Validate a live owner marker without trusting malformed state."""
     try:
-        marker = json.loads(Path(path).read_text(encoding="utf-8"))
+        marker = parse_json(Path(path).read_text(encoding="utf-8"))
         pid = int(marker.get("owner_pid", marker.get("pid", -1)))
         heartbeat = float(marker.get("heartbeat_at", marker.get("heartbeat", 0)))
         started = float(marker.get("started_at", marker.get("ts", 0)))
@@ -142,7 +148,7 @@ class SwitchLockCoordinator:
         protocol is known to be gone, even if its process id looks alive.
         """
         try:
-            foreign = json.loads(raw)
+            foreign = parse_json(raw)
             return (foreign.get("protocol") != "flock"
                     and foreign.get("state") != "released"
                     and int(foreign.get("owner_pid", -1)) != os.getpid()

@@ -10,7 +10,7 @@ from typing import Any, Optional
 from .arbiter import MediaArbiter
 from .comfy_watchdog import ComfyWorkflowRunner
 from .config import ArbiterConfig, ComfyConfig, LLMConfig
-from .proc import http_json, refused, run_bytes
+from .proc import health_status, http_json, refused, run_bytes
 
 
 class ServiceError(RuntimeError):
@@ -37,20 +37,14 @@ class LLMService:
 
     def _status(self) -> str:
         try:
-            data = http_json(self.config.health_url, timeout=5)
-        except urllib.error.HTTPError as exc:
-            return "loading" if exc.code == 503 else "unknown"
-        except ValueError:
-            return "ok"  # a 2xx answer that is not JSON
+            return health_status(lambda: http_json(self.config.health_url, timeout=5))
+        except urllib.error.HTTPError:
+            return "unknown"
         except OSError as exc:
             if not refused(exc):
                 return "unknown"
             exited = self._process.poll() if self._process is not None else None
             return "failed" if exited not in (None, 0) else "down"
-        status = data.get("status", "ok") if isinstance(data, dict) else "ok"
-        if status == "ok":
-            return "ok"
-        return "loading" if str(status).startswith("loading") else "unknown"
 
     def _busy_slots(self) -> Optional[int]:
         if self.config.slots_url is None:
@@ -103,8 +97,7 @@ class ComfyService:
     def runner(self, **options: Any) -> ComfyWorkflowRunner:
         # Over HTTP alone a long sampling step shows no progress, so only the
         # deadline for the kind of job applies, not the inactivity timeout.
-        return ComfyWorkflowRunner(self.config.url, self.config.output_dir,
-                                   inactivity_sec=float("inf"), **options)
+        return ComfyWorkflowRunner(self.config.url, None, inactivity_sec=float("inf"), **options)
 
     def reachable(self) -> bool:
         """Whether ComfyUI answers. Slow is not absent: it may be loading a model."""

@@ -18,7 +18,8 @@ from .config import ArbiterConfig, ConfigError, default_state_dir
 from .lockfile import (LockBusy, SwitchLockCoordinator, atomic_write_json,
                        fsync_directory, lock_is_held, read_marker)
 from .memory import (MemoryLimits, MemoryMonitor, MemorySnapshot, fits_budget,
-                     refusal_reason, wait_for_fresh_memory, wait_until)
+                     refusal_reason, too_large, undecidable, wait_for_fresh_memory, wait_until)
+from .proc import parse_json
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_BUSY = 0, 1, 2, 5
 
@@ -107,12 +108,14 @@ class MediaArbiter:
             return "LLM_STATE_UNKNOWN"
         return "LLM_BUSY" if int(busy) > 0 else None
 
-    def _mark(self, state: str, reason: str) -> None:
+    def mark(self, state: str, reason: str) -> None:
+        """Record that the model server has to be started again; needs the lock."""
         atomic_write_json(self.yield_path, {
             "state": state, "reason": reason, "owner_pid": os.getpid(),
             "started_at": time.time(), "heartbeat_at": time.time()})
 
-    def _clear_mark(self) -> None:
+    def clear_mark(self) -> None:
+        """Record that nothing is owed any more; needs the lock."""
         self.yield_path.unlink(missing_ok=True)
         fsync_directory(self.state_dir)
 
@@ -161,9 +164,9 @@ class MediaArbiter:
                 if idx < 2 and idle_poll_interval > 0:
                     time.sleep(idle_poll_interval)
             if self._stop_llm is not None:
-                self._mark("stopping", reason)
+                self.mark("stopping", reason)
                 self._stop_llm()
-            self._mark("yielded", reason)
+            self.mark("yielded", reason)
             return "yielded"
         except Exception:
             self._drop_lock(taken_here, "yield_failed")
@@ -186,7 +189,7 @@ class MediaArbiter:
         marker = read_marker(self.yield_path) or {}
         status = self._health().get("status")
         if marker.get("state") in {"yielded", "restoring"} and status == "ok":
-            self._clear_mark()  # somebody, or the dead process, already started it
+            self.clear_mark()  # somebody, or the dead process, already started it
             return False
         if marker.get("state") != "yielded" or status != "down":
             # Half-way through a stop or a start: finish by stopping, so that
@@ -194,15 +197,17 @@ class MediaArbiter:
             if self._stop_llm is None:
                 raise RuntimeError("stop_llm is not configured")
             self._stop_llm()
-            self._mark("yielded", str(marker.get("reason", "recovered")))
+            self.mark("yielded", str(marker.get("reason", "recovered")))
         return True
 
     def restore(self, timeout_sec: float = 300.0, need_gb: float = 0.0,
                 target_wired_max: Optional[float] = None, settle_sec: float = 30.0) -> bool:
         """Free media memory and start the model server, if it fits.
 
-        Leaves the lock alone. Returns False, with ``yield.json`` still in
-        place, if memory is unreadable or too full or the server does not come up.
+        ``need_gb`` is what the server needs. Without it, only what is in use
+        already is held against the limits. Leaves the lock alone. Returns
+        False, with ``yield.json`` still in place, if memory is unreadable or
+        too full or the server does not come up.
         """
         if self._start_llm is None:
             raise RuntimeError("start_llm is not configured")
@@ -224,7 +229,7 @@ class MediaArbiter:
                     break
                 time.sleep(0.1)
             if self.yield_path.exists():
-                self._mark("restoring", "restore")
+                self.mark("restoring", "restore")
             self._start_llm()
             deadline = time.monotonic() + timeout_sec
             while True:
@@ -235,20 +240,25 @@ class MediaArbiter:
                     return False
                 time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
         # Before the lock is dropped: afterwards the marker could be someone else's.
-        self._clear_mark()
+        self.clear_mark()
         return True
+
+    def why_not_restart(self, need_gb: float) -> Optional[str]:
+        """Say why the server certainly could not be started again once stopped, or None."""
+        return undecidable(self.monitor.read(), self.limits) or too_large(need_gb, self.limits)
 
     def restart(self, timeout_sec: float, need_gb: float, reason: str = "restart",
                 settle_sec: float = 30.0) -> bool:
         """Stop the model server, whatever state it is in, and start it if it fits.
 
-        Call with the lock held. A crash in between leaves ``yield.json``.
+        Call with the lock held, and after ``why_not_restart``. A crash in
+        between leaves ``yield.json``.
         """
         if self._stop_llm is None:
             raise RuntimeError("stop_llm is not configured")
-        self._mark("stopping", reason)
+        self.mark("stopping", reason)
         self._stop_llm()
-        self._mark("yielded", reason)
+        self.mark("yielded", reason)
         return self.restore(timeout_sec, need_gb, settle_sec=settle_sec)
 
     def restore_llm(self, target_wired_max: Optional[float] = None, timeout_sec: float = 300.0,
@@ -267,10 +277,10 @@ class MediaArbiter:
         """Release the lock but keep ``yield.json`` for a later recovery."""
         self._drop_lock(True, "not_restored")
 
-    def boot_recovery(self) -> bool:
-        """Finish a yield that a dead process left behind."""
+    def boot_recovery(self, need_gb: float = 0.0, timeout_sec: float = 300.0) -> bool:
+        """Finish a yield that a dead process left behind; see ``restore``."""
         with self.exclusive("recovery"):
-            return self.restore() if self.settle_interrupted_yield() else True
+            return self.restore(timeout_sec, need_gb) if self.settle_interrupted_yield() else True
 
 
 def _snapshot_json(snapshot: MemorySnapshot) -> dict[str, Any]:
@@ -300,10 +310,12 @@ def status(config: ArbiterConfig) -> dict[str, Any]:
                     "SELECT status,COUNT(*) FROM jobs GROUP BY status")}
         except sqlite3.Error:
             jobs = None
+    # Asked again, in case a run began after the first look.
+    abandoned = (owed or "running" in (jobs or {})) and not (held or lock_is_held(lock_path))
     return {**_snapshot_json(snapshot), **_limits_json(config.limits),
             "state_dir": str(config.state_dir), "lock_held": held,
             "lock": read_marker(lock_path) if held else None,
-            "llm_restart_owed": owed, "needs_recovery": owed and not held, "jobs": jobs}
+            "llm_restart_owed": owed, "needs_recovery": abandoned, "jobs": jobs}
 
 
 def _positive_gb(text: str) -> float:
@@ -318,7 +330,7 @@ def _positive_gb(text: str) -> float:
 
 def _load_workflow(path: Path) -> dict[str, Any]:
     try:
-        workflow = json.loads(path.read_text(encoding="utf-8"))
+        workflow = parse_json(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read workflow {path}: {exc}") from None
     if not isinstance(workflow, dict) or not workflow:
@@ -336,8 +348,11 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--state-dir", type=Path, help="lock, queue and yield state")
     common.add_argument("--memory-json", metavar="PATH",
                         help="telemetry file to use, or the word direct for the built-in probe")
-    common.add_argument("--soft-target-gb", type=_positive_gb)
-    common.add_argument("--hard-cap-gb", type=_positive_gb)
+    common.add_argument("--hard-cap-gb", type=_positive_gb,
+                        help="what is in use, the request and the overhead have to fit under this")
+    common.add_argument("--soft-target-gb", type=_positive_gb,
+                        help="memory use has to be below this before the model server is started "
+                        "again; no effect on check")
     parser = argparse.ArgumentParser(prog="asma-arbiter")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", parents=[common], help="show memory, lock and queue state")
@@ -373,6 +388,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ConfigError as exc:
         print(f"asma-arbiter: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    except (OSError, sqlite3.Error) as exc:  # a full disk, a state directory without access
+        print(f"asma-arbiter: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
     except KeyboardInterrupt:
         return 130
     print(json.dumps(result, indent=2, allow_nan=False))
@@ -408,8 +426,13 @@ def _dispatch(args: argparse.Namespace, config: ArbiterConfig) -> tuple[dict[str
         if args.command == "cancel":
             done = store.cancel(args.job_id)
             return {"ok": done, "id": args.job_id}, EXIT_OK if done else EXIT_REFUSED
-        # Ctrl-C and SIGTERM unwind normally, so the model server is restored.
-        signal.signal(signal.SIGTERM, _raise_exit)
+        if args.command == "run" and args.max_jobs < 0:
+            raise ConfigError("--max-jobs must not be negative")
+        # Ctrl-C, SIGTERM and a closed terminal unwind normally, so the model server
+        # is restored. Under nohup SIGHUP is ignored, and stays so.
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(number) is not signal.SIG_IGN:
+                signal.signal(number, _raise_exit)
         runner = JobRunner(config, store)
         report = runner.run(args.max_jobs) if args.command == "run" else runner.recover()
         if report.get("busy"):

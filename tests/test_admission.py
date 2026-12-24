@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from apple_silicon_media_arbiter import memory
+from apple_silicon_media_arbiter import memory, switcher, watchdog
 from apple_silicon_media_arbiter.arbiter import MediaArbiter, main
 from apple_silicon_media_arbiter.config import ArbiterConfig, ConfigError
 from apple_silicon_media_arbiter.memory import (MemoryLimits, MemoryMonitor, MemorySnapshot,
@@ -22,7 +22,8 @@ LIMITS = MemoryLimits(94, 102, 3)
 
 def telemetry(**changes):
     data = {"schema_version": 2, "telemetry_valid": True, "gpu_valid": True,
-            "ts_epoch": time.time(), "sample_seq": 1, "wired_projected_gb": 1.0}
+            "ts_epoch": time.time(), "sample_seq": 1, "wired_projected_gb": 1.0,
+            "pressure_zone": "GREEN", "vm_pressure": "NORMAL"}
     data.update(changes)
     return data
 
@@ -49,11 +50,11 @@ class Sandbox(unittest.TestCase):
         path.write_text(data if isinstance(data, str) else json.dumps(data))
         return path
 
-    def cli(self, *args: str):
+    def cli(self, *args: str, tool=main):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                code = main(list(args))
+                code = tool(list(args))
             except SystemExit as exc:
                 code = exc.code
         return code, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
@@ -112,6 +113,28 @@ class ProbeOnlyTests(Sandbox):
         self.assertEqual((code, answer["ok"]), (1, False))
         self.assertEqual(http.call_args.args[0], "http://127.0.0.1:9/free")
 
+    def test_absurdly_nested_json_is_refused_without_a_crash(self) -> None:
+        deep = str(self.write("deep.json", "[" * 200_000))
+        code, answer, _ = self.check("5", "--memory-json", deep)
+        self.assertEqual((code, answer["readable"]), (1, False))
+        code, _, error = self.cli("enqueue", "--need-gb", "1", "--workflow", deep)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read workflow", error)
+
+    def test_state_directory_that_cannot_be_used_is_an_error_message(self) -> None:
+        file = str(self.write("w.json", {"1": {}}))
+        config = str(self.write("c.json", {
+            "memory": {"json_path": str(self.write("m.json", telemetry()))},
+            "llm": {"health_url": "http://127.0.0.1:9/", "start": ["x"], "stop": ["x"]},
+            "profiles": {"a": {"memory_gb": 1}}}))
+        for tool, *args in ((main, "enqueue", "--need-gb", "1", "--workflow", file),
+                            (switcher.main, "use", "a"), (watchdog.main,)):
+            with self.subTest(tool.__module__):
+                code, answer, error = self.cli(*args, "--config", config, "--state-dir", file,
+                                               tool=tool)
+                self.assertEqual((code, answer), (1, None))
+                self.assertIn(file, error)
+
     def test_status_is_valid_json_and_fails_when_unreadable(self) -> None:
         code, answer, _ = self.cli("status")
         self.assertEqual((code, answer["wired_projected_gb"]), (1, None))
@@ -162,16 +185,34 @@ class SourceTests(Sandbox):
                 self.assertFalse(MemoryMonitor(self.write("m.json", data)).read().readable)
         self.assertTrue(MemoryMonitor(self.write("m.json", telemetry())).read().readable)
 
+    def test_every_reported_pressure_has_to_be_a_known_good_one(self) -> None:
+        good = ({}, {"pressure_zone": "YELLOW", "vm_pressure": "WARN", "vm_pressure_level": 2},
+                {"pressure_zone": None}, {"vm_pressure": None})
+        # The governor's zone can be GREEN while the kernel reports critical pressure.
+        bad = ({"vm_pressure": "CRITICAL"}, {"vm_pressure": "UNKNOWN"}, {"vm_pressure_level": 4},
+               {"vm_pressure_level": 0}, {"pressure_zone": "ORANGE_PAUSE"},
+               {"pressure_zone": "RED_KILL"}, {"pressure_zone": "red_kill"},
+               {"pressure_zone": "PURPLE"}, {"pressure_zone": None, "vm_pressure": None})
+        for changes, expected in [(c, 0) for c in good] + [(c, 1) for c in bad]:
+            path = self.write("m.json", telemetry(**changes))
+            with self.subTest(changes):
+                code, answer, _ = self.cli("check", "--need-gb", "1", "--probe-only",
+                                           "--memory-json", str(path))
+                self.assertEqual((code, answer["ok"]), (expected, not expected))
+
 
 class DirectProbeTests(unittest.TestCase):
     VM = b"(page size of 16384 bytes)\nPages free: 9.\nPages wired down: 131072.\n"
-    GPU = b'"Alloc system memory"=4294967296 "In use system memory"=1073741824'
+    # As printed by macOS 26: the "(driver)" key comes first and is another number.
+    GPU = (b'"PerformanceStatistics" = {"In use system memory (driver)"=0,'
+           b'"Alloc system memory"=4294967296,"In use system memory"=1073741824}')
 
     def probe(self, **outputs):
         answers = {"vm_stat": self.VM, "ioreg": self.GPU, "sysctl": b"1\n", **outputs}
 
         def run(command, timeout=2.0, env=None):
-            raw = answers[command[0]]
+            self.assertTrue(os.path.isabs(command[0]), "cron's PATH has no /usr/sbin")
+            raw = answers[os.path.basename(command[0])]
             return (1, "", "") if raw is None else (0, raw.decode(), "")
         with patch.object(memory, "run_bytes", side_effect=run):
             return MemoryMonitor.from_source("direct").read()
@@ -217,9 +258,16 @@ class LimitTests(Sandbox):
                      {"memory": {"hard_cap_gb": True}}, {"llm": {"start": ["x"]}},
                      {"llm": {"health_url": "http://x", "start": "a string"}},
                      {"llm": {"health_url": "http://x", "yield_policy": "maybe"}},
-                     {"comfy": {"url": "127.0.0.1:8188"}}, {"max_attempts": 0}):
+                     {"comfy": {"url": "127.0.0.1:8188"}}, {"max_attempts": 0},
+                     {"comfy": {"url": "http://127.0.0.1:port"}}, {"comfy": {"url": "http://"}},
+                     {"comfy": {"url": "http://127.0.0.1:8188", "output_dir": "/tmp"}},
+                     {"memory": {"hard_cap_gb": 10 ** 400}},
+                     {"profiles": {"other": 1}}, {"profiles": {"other": {"memory_gb": "big"}}},
+                     {"profiles": {"other": {"start": "llama-server -m x"}}},
+                     {"profiles": {}, "active_profile": "gone"}, {"active_profile": 1},
+                     "[" * 200_000):
             path = self.write("c.json", data)
-            with self.subTest(data=data):
+            with self.subTest(data=str(data)[:60]):
                 code, answer, error = self.cli("check", "--need-gb", "1", "--probe-only",
                                                "--config", str(path))
                 self.assertEqual((code, answer), (2, None))

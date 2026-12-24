@@ -78,6 +78,8 @@ class ComfyWorkflowRunner:
 
     def run(self, workflow: dict[str, Any], kind: str = "image",
             cancelled: Optional[Callable[[], bool]] = None) -> dict[str, Any]:
+        if cancelled and cancelled():
+            raise WorkflowCancelled("workflow cancelled before it was submitted")
         started = time.monotonic()
         deadline = self.DEADLINES.get(kind, self.DEADLINES["image"])
         # Recorded before it is sent: if this process dies in between, recovery
@@ -85,9 +87,18 @@ class ComfyWorkflowRunner:
         # caller's id answer with their own, which is then recorded instead.
         requested = str(uuid.uuid4())
         self.on_submit(requested)
-        prompt = http_json(f"{self.base_url}/prompt", method="POST",
-                           payload={"prompt": workflow, "prompt_id": requested}, timeout=30)
-        prompt_id = str(prompt.get("prompt_id", ""))
+        try:
+            answer = http_json(f"{self.base_url}/prompt", method="POST",
+                               payload={"prompt": workflow, "prompt_id": requested}, timeout=30)
+            prompt_id = str(answer.get("prompt_id") or "") if isinstance(answer, dict) else ""
+        except urllib.error.HTTPError:
+            raise  # not accepted
+        except (OSError, ValueError) as exc:
+            if refused(exc):
+                raise
+            # The answer is lost, but the workflow may have been accepted. Look for
+            # it like for any other; if ComfyUI does not know it, that fails below.
+            prompt_id = requested
         if not prompt_id:
             raise RuntimeError("ComfyUI did not return prompt_id")
         if prompt_id != requested:

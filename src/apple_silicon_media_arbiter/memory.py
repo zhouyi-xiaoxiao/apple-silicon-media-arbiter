@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import math
 import os
 import re
@@ -11,13 +10,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .proc import run_bytes
+from .proc import parse_json, run_bytes
+
+# Full paths, because the PATH of a cron job does not include /usr/sbin.
+VM_STAT, IOREG, SYSCTL = "/usr/bin/vm_stat", "/usr/sbin/ioreg", "/usr/sbin/sysctl"
 
 
 def _finite(value: Any) -> bool:
     try:
         return math.isfinite(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
@@ -53,7 +55,7 @@ class MemorySnapshot:
 
 def physical_memory_gb() -> Optional[float]:
     """Return installed memory in GiB, or None when it cannot be determined."""
-    rc, text, _ = run_bytes(["sysctl", "-n", "hw.memsize"], timeout=2.0)
+    rc, text, _ = run_bytes([SYSCTL, "-n", "hw.memsize"], timeout=2.0)
     try:
         size = int(text.strip()) if rc == 0 else 0
     except ValueError:
@@ -98,9 +100,22 @@ def governor_state_path() -> Path:
     return Path(base).expanduser() / "live_memory.json"
 
 
-# Pressure levels at which nothing new is admitted: the kernel's own critical
-# level, and the governor zones in which it is pausing or killing processes.
-BLOCKING_PRESSURE = frozenset({"4", "CRITICAL", "ORANGE_PAUSE", "RED_KILL", "BLACKOUT"})
+# The only pressure levels at which something is admitted: the kernel's normal and
+# warning levels, and the governor zones in which it pauses and kills nothing.
+# A level that is critical, unknown to this version or missing admits nothing.
+ADMITTING_PRESSURE = frozenset({"1", "2", "NORMAL", "WARN", "GREEN", "YELLOW"})
+
+
+def _worst_pressure(data: dict[str, Any]) -> str:
+    """The first reported pressure that admits nothing, else the first reported.
+
+    The governor's zone follows swap and compressor use, not the kernel's
+    pressure level, so one can be fine while the other is not.
+    """
+    reported = [str(data[key]) for key in ("pressure_zone", "vm_pressure", "vm_pressure_level")
+                if data.get(key) is not None]
+    blocking = [level for level in reported if level not in ADMITTING_PRESSURE]
+    return (blocking or reported or ["UNKNOWN"])[0]
 
 
 class MemoryMonitor:
@@ -139,7 +154,7 @@ class MemoryMonitor:
         if self.governor_path is None:
             return None
         try:
-            data = json.loads(self.governor_path.read_text(encoding="utf-8"))
+            data = parse_json(self.governor_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or data.get("telemetry_valid") is not True:
                 return None
             # The governor reports the projection without the GPU share when its
@@ -158,15 +173,13 @@ class MemoryMonitor:
             return MemorySnapshot(float(ts), self._seq, float(value),
                                   float(data.get("gpu_alloc_gb", 0.0) or 0.0),
                                   float(data.get("gpu_idle_gb", 0.0) or 0.0),
-                                  str(data.get("pressure_zone")
-                                      or data.get("vm_pressure") or "UNKNOWN"),
-                                  True, True, "governor")
+                                  _worst_pressure(data), True, True, "governor")
         except (OSError, ValueError, TypeError, OverflowError):
             return None
 
     @staticmethod
     def _vm_stat() -> Optional[dict[str, float]]:
-        rc, text, _ = run_bytes(["vm_stat"], timeout=2.0)
+        rc, text, _ = run_bytes([VM_STAT], timeout=2.0)
         if rc != 0:
             return None
         match = re.search(r"page size of (\d+) bytes", text)
@@ -193,22 +206,26 @@ class MemoryMonitor:
 
     @staticmethod
     def _ioreg() -> Optional[dict[str, float]]:
-        rc, text, _ = run_bytes(["ioreg", "-r", "-c", "IOAccelerator", "-d", "1", "-w", "0"], timeout=2.0)
+        rc, text, _ = run_bytes([IOREG, "-r", "-c", "IOAccelerator", "-d", "1", "-w", "0"], timeout=2.0)
         if rc != 0:
             return None
-        alloc_match = re.search(r"Alloc system memory[^0-9]*([0-9]+)", text)
-        used_match = re.search(r"In use system memory[^0-9]*([0-9]+)", text)
-        if not alloc_match:
+
+        def gb(key: str) -> Optional[float]:
+            # The whole key: there is also an "In use system memory (driver)".
+            match = re.search(rf'"{key}"\s*=\s*([0-9]+)', text)
+            return float(match.group(1)) / (1024 ** 3) if match else None
+
+        alloc = gb("Alloc system memory")
+        if alloc is None:
             return None
-        alloc = float(alloc_match.group(1)) / (1024 ** 3)
-        used = float(used_match.group(1)) / (1024 ** 3) if used_match else 0.0
+        used = gb("In use system memory") or 0.0
         return {"alloc": alloc, "used": used, "idle": max(0.0, alloc - used)}
 
     def direct_probe(self) -> Optional[MemorySnapshot]:
         """Combine vm_stat and Metal allocation with anti-skew projection."""
         vm = self._vm_stat()
         metal = self._ioreg()
-        pressure_rc, pressure_text, _ = run_bytes(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], timeout=2.0)
+        pressure_rc, pressure_text, _ = run_bytes([SYSCTL, "-n", "kern.memorystatus_vm_pressure_level"], timeout=2.0)
         pressure = pressure_text.strip() if pressure_rc == 0 else "UNKNOWN"
         if vm is None or metal is None:
             return None
@@ -234,14 +251,30 @@ class MemoryMonitor:
         return self.direct_probe() or self._invalid("the direct memory probe failed")
 
 
-def refusal_reason(snapshot: MemorySnapshot, need_gb: float, commit_floor_gb: float,
-                   limits: Optional[MemoryLimits]) -> Optional[str]:
-    """Explain why a request does not fit, or return None when it does."""
+def too_large(need_gb: float, limits: Optional[MemoryLimits]) -> Optional[str]:
+    """Explain why a request cannot fit whatever is stopped first, or return None."""
+    if limits is None or need_gb + limits.overhead_gb <= limits.hard_cap_gb:
+        return None
+    return (f"{need_gb:g} GB + {limits.overhead_gb:g} GB overhead can never fit under "
+            f"{limits.hard_cap_gb:g} GB")
+
+
+def undecidable(snapshot: MemorySnapshot, limits: Optional[MemoryLimits]) -> Optional[str]:
+    """Explain why nothing can be admitted for lack of data, or return None."""
     if limits is None:
         return "installed memory is unknown and no hard cap is configured"
     if not snapshot.readable or not _finite(snapshot.wired_projected_gb):
         return snapshot.error or "memory is unreadable"
-    if snapshot.pressure in BLOCKING_PRESSURE:
+    return None
+
+
+def refusal_reason(snapshot: MemorySnapshot, need_gb: float, commit_floor_gb: float,
+                   limits: Optional[MemoryLimits]) -> Optional[str]:
+    """Explain why a request does not fit, or return None when it does."""
+    no_data = undecidable(snapshot, limits)
+    if no_data is not None or limits is None:
+        return no_data
+    if snapshot.pressure not in ADMITTING_PRESSURE:
         return f"memory pressure is {snapshot.pressure}"
     if fits_budget(snapshot, need_gb, commit_floor_gb, limits.soft_target_gb,
                    limits.hard_cap_gb, limits.overhead_gb):
@@ -256,7 +289,7 @@ def fits_budget(snapshot: MemorySnapshot, need_gb: float,
     """Apply commitment-aware soft and hard limits to a memory snapshot."""
     if not snapshot.readable or not _finite(snapshot.wired_projected_gb):
         return False
-    if snapshot.pressure in BLOCKING_PRESSURE:
+    if snapshot.pressure not in ADMITTING_PRESSURE:
         return False
     # max(0.0, nan) is 0.0, so anything that is not a plain amount is refused.
     amounts = (need_gb, commit_floor_gb, overhead_gb, soft_target_gb, hard_cap_gb)

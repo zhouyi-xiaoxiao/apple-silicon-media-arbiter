@@ -5,14 +5,15 @@ in a memory limit must not quietly turn into a default.
 """
 from __future__ import annotations
 
-import json
 import math
 import os
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from .memory import MemoryLimits, MemoryMonitor, physical_memory_gb
+from .proc import parse_json
 
 YIELD_POLICIES = ("auto", "force", "none")
 
@@ -38,7 +39,7 @@ def _number(value: Any, name: str, minimum: float = 0.0,
         raise ConfigError(f"{name} must be a number")
     try:
         number = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         raise ConfigError(f"{name} must be a number") from None
     if not math.isfinite(number) or number < minimum or (exclusive and number == minimum):
         raise ConfigError(f"{name} must be a finite number "
@@ -59,9 +60,13 @@ def _command(value: Any, name: str) -> Optional[list[str]]:
 def _url(value: Any, name: str) -> Optional[str]:
     if value is None:
         return None
-    if not isinstance(value, str) or not value.startswith(("http://", "https://")):
-        raise ConfigError(f"{name} must be an http:// or https:// URL")
-    return value
+    try:
+        parts = urllib.parse.urlsplit(value) if isinstance(value, str) else None
+        if parts and parts.scheme in ("http", "https") and parts.hostname and parts.port != 0:
+            return value
+    except ValueError:
+        pass
+    raise ConfigError(f"{name} must be an http:// or https:// URL")
 
 
 def _section(data: Mapping[str, Any], name: str, allowed: set[str]) -> dict[str, Any]:
@@ -99,7 +104,6 @@ class LLMConfig:
 @dataclass
 class ComfyConfig:
     url: str
-    output_dir: Optional[Path] = None
 
 
 @dataclass
@@ -111,7 +115,7 @@ class ArbiterConfig:
     limits: Optional[MemoryLimits]
     memory_json: Optional[str] = None
     max_age_sec: float = 10.0
-    settle_sec: float = 10.0
+    settle_sec: float = 30.0
     max_attempts: int = 2
     llm: Optional[LLMConfig] = None
     comfy: Optional[ComfyConfig] = None
@@ -124,14 +128,18 @@ class ArbiterConfig:
     def load(cls, path: Optional[Path] = None, *, state_dir: Optional[Path] = None,
              memory_json: Optional[str] = None, soft_target_gb: Optional[float] = None,
              hard_cap_gb: Optional[float] = None, overhead_gb: Optional[float] = None,
+             active_profile: Optional[str] = None,
              env: Optional[Mapping[str, str]] = None) -> "ArbiterConfig":
-        """Merge settings; the order is command line, environment, file, default."""
+        """Merge settings; the order is command line, environment, file, default.
+
+        With ``active_profile`` the result is as if the file named that profile.
+        """
         env = os.environ if env is None else env
         named = named_config(path, env)
         config_path = named or default_state_dir() / "config.json"
         data: Any = {}
         try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
+            data = parse_json(config_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             if named:
                 raise ConfigError(f"config file not found: {config_path}") from None
@@ -146,6 +154,9 @@ class ArbiterConfig:
 
         memory = _section(data, "memory", {"json_path", "max_age_sec", "settle_sec",
                                            "soft_target_gb", "hard_cap_gb", "overhead_gb"})
+        telemetry = memory.get("json_path")
+        if telemetry and isinstance(telemetry, str) and telemetry != "direct":
+            memory = {**memory, "json_path": _beside(config_path, telemetry)}
 
         def pick(cli: Any, env_name: str, key: str) -> Any:
             if cli is not None:
@@ -155,17 +166,20 @@ class ArbiterConfig:
         source = pick(memory_json, "ASMA_MEMORY_JSON", "json_path")
         if source is not None and (not isinstance(source, (str, Path)) or not str(source)):
             raise ConfigError("the memory source must be a file path or the word direct")
-        profiles = data.get("profiles") or {}
-        if not isinstance(profiles, dict):
-            raise ConfigError("profiles must be an object")
+        profiles = _profiles(data.get("profiles"))
+        active = active_profile or data.get("active_profile")
+        if active is not None and (not isinstance(active, str) or active not in profiles):
+            raise ConfigError("active_profile is not the name of one of the profiles")
         attempts = data.get("max_attempts", 2)
         if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
             raise ConfigError("max_attempts must be a whole number of at least 1")
         llm = _llm(_section(data, "llm", {
             "health_url", "slots_url", "start", "stop", "memory_gb", "yield_policy",
             "idle_poll_sec", "start_timeout_sec", "stop_timeout_sec"}))
-        if llm is not None:
-            _apply_profile(llm, profiles, data.get("active_profile"))
+        if llm is not None and active is not None:
+            # The profile says which model is started, and how large it is.
+            llm.start = profiles[active].get("start") or llm.start
+            llm.memory_gb = profiles[active].get("memory_gb") or llm.memory_gb
         return cls(
             path=config_path,
             state_dir=resolve_state_dir(config_path, data, state_dir, env),
@@ -174,24 +188,31 @@ class ArbiterConfig:
                            pick(overhead_gb, "ASMA_OVERHEAD_GB", "overhead_gb")),
             memory_json=str(source) if source is not None else None,
             max_age_sec=_number(memory.get("max_age_sec", 10.0), "memory.max_age_sec", 0, True),
-            settle_sec=_number(memory.get("settle_sec", 10.0), "memory.settle_sec"),
+            settle_sec=_number(memory.get("settle_sec", 30.0), "memory.settle_sec"),
             max_attempts=attempts,
             llm=llm,
-            comfy=_comfy(_section(data, "comfy", {"url", "output_dir"})),
+            comfy=_comfy(_section(data, "comfy", {"url"})),
             profiles=profiles)
+
+
+def _beside(config_path: Path, value: str) -> Path:
+    """A path in the config file means the same wherever a tool is started."""
+    return config_path.parent / Path(value).expanduser()
 
 
 def resolve_state_dir(config_path: Path, data: Mapping[str, Any],
                       explicit: Optional[Path] = None,
                       env: Optional[Mapping[str, str]] = None) -> Path:
     """One rule for all three tools, so that they always share one lock file."""
-    env = os.environ if env is None else env
-    chosen = explicit or env.get("ASMA_STATE_DIR") or data.get("state_dir")
-    if chosen is None:
+    chosen = explicit or (os.environ if env is None else env).get("ASMA_STATE_DIR")
+    if chosen:
+        return Path(chosen).expanduser()
+    named = data.get("state_dir")
+    if named is None:
         return config_path.parent
-    if not isinstance(chosen, (str, Path)) or not str(chosen):
+    if not isinstance(named, str) or not named:
         raise ConfigError("state_dir must be a path")
-    return Path(chosen).expanduser()
+    return _beside(config_path, named)
 
 
 def _limits(soft: Any, hard: Any, overhead: Any) -> Optional[MemoryLimits]:
@@ -237,15 +258,20 @@ def _llm(data: dict[str, Any]) -> Optional[LLMConfig]:
                                  "llm.stop_timeout_sec", 0, True))
 
 
-def _apply_profile(llm: LLMConfig, profiles: dict[str, Any], active: Any) -> None:
-    """Let the active profile say which model is started, and how large it is."""
-    profile = profiles.get(active) if isinstance(active, str) else None
-    if not isinstance(profile, dict):
-        return
-    if profile.get("start") is not None:
-        llm.start = _command(profile["start"], f"profiles.{active}.start")
-    if profile.get("memory_gb") is not None:
-        llm.memory_gb = _number(profile["memory_gb"], f"profiles.{active}.memory_gb", 0, True)
+def _profiles(data: Any) -> dict[str, dict[str, Any]]:
+    """Check all of them, so that a mistake shows up before a switch, not during one."""
+    if data is None:
+        return {}
+    if not isinstance(data, dict) or not all(isinstance(value, dict) for value in data.values()):
+        raise ConfigError("profiles must be an object of objects")
+    checked = {}
+    for name, profile in data.items():
+        size = profile.get("memory_gb")
+        checked[name] = {
+            **profile, "start": _command(profile.get("start"), f"profiles.{name}.start"),
+            "memory_gb": None if size is None else _number(
+                size, f"profiles.{name}.memory_gb", 0, True)}
+    return checked
 
 
 def _comfy(data: dict[str, Any]) -> Optional[ComfyConfig]:
@@ -254,7 +280,4 @@ def _comfy(data: dict[str, Any]) -> Optional[ComfyConfig]:
     url = _url(data.get("url"), "comfy.url")
     if url is None:
         raise ConfigError("comfy.url is required when comfy is configured")
-    output = data.get("output_dir")
-    if output is not None and (not isinstance(output, str) or not output):
-        raise ConfigError("comfy.output_dir must be a path")
-    return ComfyConfig(url.rstrip("/"), Path(output).expanduser() if output else None)
+    return ComfyConfig(url.rstrip("/"))

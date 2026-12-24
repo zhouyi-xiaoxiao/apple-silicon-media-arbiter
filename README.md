@@ -51,15 +51,15 @@ The answer describes this moment. It reserves nothing: two programs that check a
 
 1. `--memory-json PATH`
 2. the environment variable `ASMA_MEMORY_JSON`
-3. `memory.json_path` in the config file
+3. `memory.json_path` in the config file; a relative path there is relative to that file
 4. [apple-silicon-memory-governor](https://github.com/zhouyi-xiaoxiao/apple-silicon-memory-governor)'s `live_memory.json`, in `$ASMG_STATE_DIR` or `~/.local/state/apple-silicon-memory-governor`, if it is fresh and valid
 5. a direct probe with `vm_stat`, `ioreg` and `sysctl`
 
-A source named in 1–3 is the only one used: if it is missing, stale (10 seconds) or malformed, the answer is no. The word `direct` in place of a path selects the direct probe.
+A source named in 1–3 is the only one used: if it is missing, malformed, or older than 10 seconds (`memory.max_age_sec`), the answer is no. The word `direct` in place of a path selects the direct probe.
 
-**Limits** are derived from installed memory: a hard cap of 80%, with at least 4 GB left free, and a soft target of 92% of the cap. On a 128 GB Mac that is 102.4 and 94.2 GB, on a 16 GB Mac 12 and 11 GB. Change them with `--hard-cap-gb` and `--soft-target-gb`, `ASMA_HARD_CAP_GB` and `ASMA_SOFT_TARGET_GB`, or in the config file. Every request gets 3 GB of overhead added (`memory.overhead_gb`).
+**Limits.** A request fits if what is in use, the request and 3 GB of overhead (`memory.overhead_gb`) together stay under the hard cap. The cap is 80% of installed memory, with at least 4 GB left free: 102.4 GB on a 128 GB Mac, 12 GB on a 16 GB Mac. Change it with `--hard-cap-gb`, `ASMA_HARD_CAP_GB` or `memory.hard_cap_gb` in the config file. There is also a soft target of 92% of the cap (`--soft-target-gb` and so on). It has no effect on `check`: memory use has to be below it before `run` starts the model server again.
 
-**What is counted** is wired memory and GPU allocations. Ordinary memory of other applications is not, because macOS can compress or swap it. With many large applications open, a request can fit by this measure and still make the machine swap. Nothing is admitted while the kernel reports critical pressure.
+**What is counted** is wired memory and GPU allocations. Ordinary memory of other applications is not, because macOS can compress or swap it. With many large applications open, a request can fit by this measure and still make the machine swap. Nothing is admitted while the kernel reports critical memory pressure, while the governor is pausing or killing processes, or if the pressure is missing or not a known level.
 
 ## Run jobs
 
@@ -71,9 +71,11 @@ Copy [`examples/config.example.json`](examples/config.example.json) to `~/.asma/
 | `llm.slots_url` | `llama-server`'s `/slots`, used to see whether the server is idle |
 | `llm.start` | command as an array of strings. No shell is involved, so `~` and `$HOME` are not expanded. It may stay in the foreground or return at once |
 | `llm.stop` | same. It has to stop the server for good, also while it is still loading; a supervisor that restarts it immediately defeats the purpose |
-| `llm.memory_gb` | memory the model needs. It is only started again if this fits |
+| `llm.memory_gb` | memory the model needs. It is only started again if this fits. To find the number, compare `wired_projected_gb` in `asma-arbiter status` with the server running and stopped |
 | `llm.yield_policy` | `auto`: stop the server only after three idle polls. `force`: stop it even if busy. `none`: never stop it |
+| `llm.start_timeout_sec`, `llm.stop_timeout_sec` | how long the server may take to become healthy (300 seconds) and to stop (60 seconds) |
 | `comfy.url` | ComfyUI's address |
+| `memory.settle_sec` | how long to wait for memory to be freed, and for ComfyUI to stop a cancelled workflow (30 seconds) |
 
 If there is no `slots_url`, or it cannot be read, `auto` does not stop the server. Use `force` for servers without such an endpoint.
 
@@ -87,14 +89,16 @@ asma-arbiter run
 asma-arbiter recover
 ```
 
-`run` works through the queue and exits. For each job it checks memory, then asks ComfyUI to unload models, then stops the model server, and goes only as far as needed. At the end it starts the model server again if it had stopped it. If a job still does not fit, it stays queued and `run` exits 1. A job is stopped after 30 minutes (`--kind image`), 1 hour (`audio`) or 4 hours (`video`).
+`run` works through the queue and exits. For each job it checks memory, then asks ComfyUI to unload models, then stops the model server, and goes only as far as needed. It does not stop the server if that would free too little for the job, or if the server might not fit again afterwards. At the end it starts the model server again if it had stopped it. If a job still does not fit, it stays queued and `run` exits 1. A job is stopped after 30 minutes (`--kind image`), 1 hour (`audio`) or 4 hours (`video`).
 
 ### If something is interrupted
 
-- Ctrl-C and `SIGTERM`: the workflow is cancelled, the job goes back to the queue, the model server is started again.
-- `SIGKILL`, a crash or a power loss: the next `run` or `recover` does the same. The lock is a kernel `flock`, which disappears with its holder, so there is no stale lock to delete. Before the model server is stopped, `yield.json` records that a restart is owed.
-- A job that was running when the arbiter died twice is marked failed instead of being tried a third time (`max_attempts`).
-- If the model server does not fit or does not come up, `run` exits 1, says why, and `recover` tries again. `status` shows `needs_recovery`.
+- Ctrl-C, `SIGTERM` and closing the terminal: the workflow is cancelled, the job goes back to the queue, the model server is started again.
+- `SIGKILL`, a crash or a reboot: the next `run` or `recover` does the same. The lock is a kernel `flock`, which disappears with its holder, so there is no stale lock to delete. Before the model server is stopped, `yield.json` records that a restart is owed.
+- ComfyUI stops answering in the middle of a job: `run` exits 1. The next `run` or `recover` cancels the workflow, or takes over its result if it was finished by then.
+- The model server does not fit or does not come up: `run` exits 1 and says why. `recover` tries again.
+
+A job that was cut off twice by a kill, a crash or a silent ComfyUI is marked failed instead of being tried a third time (`max_attempts`). Whenever something is left to do, `status` shows `needs_recovery`.
 
 Nothing runs `recover` for you after a reboot. Call it at login or from a scheduler if you need that.
 
@@ -107,11 +111,11 @@ asma-switch list
 asma-switch use small
 ```
 
-`asma-watchdog` only probes. With `--once` it also restarts a server that refuses connections, or that failed to answer three times in a row, at most six times an hour, and not while a job or a switch holds the lock.
+`asma-watchdog` only probes, and exits 0 if the server is healthy, otherwise 1. With `--once` it also restarts a server that refuses connections, or that gave no healthy answer three times in a row. After six restarts within an hour it makes only one attempt every 15 minutes until the server is healthy again. It does nothing while a job or a switch holds the lock, and does not stop a server when memory cannot be read, because it could not start it again.
 
-`asma-switch use` stops the server and starts it with another entry of `profiles`; a profile can have its own `start` and `memory_gb`. If the new model does not fit or does not become healthy, it goes back to the previous one. It does not wait for the server to be idle.
+`asma-switch use` stops the server and starts it with another entry of `profiles`; a profile can have its own `start` and `memory_gb`. A model that can never fit is refused before anything is stopped. If the new model does not fit at the moment or does not become healthy, it goes back to the previous one. It does not wait for the server to be idle. The choice is written to the config file, and if the switch is interrupted, `asma-arbiter recover` starts the profile named there.
 
-All three commands take `--config` (or `ASMA_CONFIG`) and `--state-dir` (or `ASMA_STATE_DIR`), and share one lock as long as they use the same config file.
+All three commands take `--config` (or `ASMA_CONFIG`) and `--state-dir` (or `ASMA_STATE_DIR`). They share one lock as long as they use the same state directory, by default the directory of the config file.
 
 ## Development
 

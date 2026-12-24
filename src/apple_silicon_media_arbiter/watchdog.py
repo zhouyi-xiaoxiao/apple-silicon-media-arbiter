@@ -5,7 +5,6 @@ import argparse
 import json
 import sys
 import time
-import urllib.error
 from pathlib import Path
 from typing import Any, Optional
 
@@ -13,7 +12,7 @@ from .config import (ArbiterConfig, ConfigError, default_state_dir, named_config
                      resolve_state_dir)
 from .lockfile import (LockBusy, atomic_write_json, is_active_marker, lock_is_held,
                        read_marker)
-from .proc import http_json, process_cpu_seconds, refused
+from .proc import health_status, http_json, process_cpu_seconds, refused
 
 
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8080/health"  # llama-server's default port
@@ -26,9 +25,11 @@ class LLMWatchdog:
     config file. Without them it reports what it sees and does nothing.
     """
 
-    # A server that answers slowly gets this many chances; one that refuses
-    # connections is restarted at once.
+    # A server that answers slowly, or with an error, gets this many chances; one
+    # that refuses connections is restarted at once.
     MAX_SILENT_PROBES = 3
+    MAX_RESTARTS_PER_HOUR = 6
+    DEGRADED_RETRY_SEC = 900.0
 
     def __init__(self, config: Optional[Path] = None, state_dir: Optional[Path] = None) -> None:
         self.config = named_config(config) or default_state_dir() / "config.json"
@@ -44,10 +45,7 @@ class LLMWatchdog:
         self.state = self._load()
 
     def _load(self) -> dict[str, Any]:
-        try:
-            return json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {"restart_timestamps": [], "consecutive_fails": 0}
+        return read_marker(self.state_path) or {"restart_timestamps": [], "consecutive_fails": 0}
 
     def _save(self) -> None:
         atomic_write_json(self.state_path, self.state)
@@ -56,8 +54,11 @@ class LLMWatchdog:
         # The flock counts, not the age of the marker: a long video job is still
         # an active yield after two hours, and so is one on a machine that slept.
         now = time.time()
-        if lock_is_held(self.switch_lock) or is_active_marker(self.switch_lock, now, 60, 7200):
-            marker = read_marker(self.switch_lock) or {}
+        held = lock_is_held(self.switch_lock)
+        marker = read_marker(self.switch_lock) or {}
+        # A marker that follows the flock protocol means nothing without the flock.
+        if held or (marker.get("protocol") != "flock"
+                    and is_active_marker(self.switch_lock, now, 60, 7200)):
             return "yielded" if marker.get("reason") in {"yield_llm", "media_run"} else "switching"
         if is_active_marker(self.yield_path, now, 120, 7200):
             return "yielded"
@@ -78,54 +79,52 @@ class LLMWatchdog:
         return decoded > 0 and current - previous_cpu < min_cpu_delta
 
     def probe(self, health_url: Optional[str] = None) -> dict[str, Any]:
-        if health_url is None:
-            llm = self.settings.llm if self.settings else None
-            health_url = llm.health_url if llm else DEFAULT_HEALTH_URL
+        llm = self.settings.llm if self.settings else None
+        url = health_url or (llm.health_url if llm else DEFAULT_HEALTH_URL)
         try:
-            try:
-                data = http_json(health_url, timeout=10)
-            except urllib.error.HTTPError as exc:
-                if exc.code != 503:
-                    raise
-                data = {"status": "loading"}  # llama-server, while it reads the model
-            data = data if isinstance(data, dict) else {}
-            if data.get("status") == "loading" or data.get("status") == 503:
-                since = float(self.state.get("loading_since") or time.time())
-                self.state["loading_since"] = since
-                self._save()
-                if time.time() - since > 300:
-                    return {"healthy": False, "reason": "loading timeout"}
-                return {"healthy": False, "loading": True}
-            self.state.pop("loading_since", None)
-            self.state["consecutive_fails"] = 0
-            self.state["degraded"] = False
-            self.state["next_retry"] = 0.0
-            self._save()
-            return {"healthy": data.get("status", "ok") == "ok"}
+            status = health_status(lambda: http_json(url, timeout=10))
+            if status == "unknown":
+                raise ConnectionError("the server answers, but does not report status ok")
         except Exception as exc:
             self.state.pop("loading_since", None)
             self.state["consecutive_fails"] = int(self.state.get("consecutive_fails", 0)) + 1
             self._save()
             return {"healthy": False, "down": refused(exc), "reason": str(exc)}
+        if status == "loading":
+            since = float(self.state.get("loading_since") or time.time())
+            self.state["loading_since"] = since
+            self._save()
+            if time.time() - since > (llm.start_timeout_sec if llm else 300.0):
+                return {"healthy": False, "reason": "loading timeout"}
+            return {"healthy": False, "loading": True}
+        self.state.pop("loading_since", None)
+        self.state.update(consecutive_fails=0, degraded=False, next_retry=0.0)
+        self._save()
+        return {"healthy": True}
 
     def restart_allowed(self) -> bool:
+        """Count a restart, or refuse it.
+
+        After six in an hour the watchdog counts as degraded. From then until a
+        probe finds the server healthy, it gets one attempt every 15 minutes.
+        """
         now = time.time()
         recent = [float(ts) for ts in self.state.get("restart_timestamps", []) if now - float(ts) < 3600]
-        if len(recent) >= 6:
-            next_retry = float(self.state.get("next_retry") or 0.0)
-            if not self.state.get("degraded") or now < next_retry:
-                if not self.state.get("degraded"):
-                    self.state["next_retry"] = now + 900.0
-                self.state["degraded"] = True
-                self.state["restart_timestamps"] = recent
-                self._save()
-                return False
-            self.state["next_retry"] = now + 900.0
-        recent.append(now)
+        was_degraded = bool(self.state.get("degraded"))
+        if was_degraded:
+            allowed = now >= float(self.state.get("next_retry") or 0.0)
+        else:
+            allowed = len(recent) < self.MAX_RESTARTS_PER_HOUR
+            self.state["degraded"] = not allowed
+        if allowed == was_degraded:  # just became degraded, or used up an attempt
+            self.state["next_retry"] = now + self.DEGRADED_RETRY_SEC
+        if allowed:
+            recent.append(now)
+            self.state["consecutive_fails"] = 0
+            self.state.pop("loading_since", None)
         self.state["restart_timestamps"] = recent
-        self.state.pop("loading_since", None)
         self._save()
-        return True
+        return allowed
 
     def run_once(self) -> dict[str, Any]:
         coordination = self.coordination_state()
@@ -155,8 +154,11 @@ class LLMWatchdog:
             with arbiter.exclusive("watchdog_restart", retry_sec=0.5):
                 if llm.health()["healthy"]:
                     return {"healthy": True}
-                if not self.restart_allowed():
-                    result.update(restarted=False, restart_skipped="too many restarts in an hour")
+                why = arbiter.why_not_restart(llm.config.memory_gb or 0.0)
+                if why is None and not self.restart_allowed():
+                    why = "too many restarts in an hour; trying every 15 minutes"
+                if why:
+                    result.update(restarted=False, restart_skipped=why)
                     return result
                 result["restarted"] = arbiter.restart(
                     llm.config.start_timeout_sec, llm.config.memory_gb or 0.0,
@@ -185,11 +187,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         if named and not named.exists():
             raise ConfigError(f"config file not found: {named}")
         watchdog = LLMWatchdog(args.config, args.state_dir)
+        result = watchdog.run_once() if args.once else watchdog.probe()
     except ConfigError as exc:
         print(f"asma-watchdog: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(watchdog.run_once() if args.once else watchdog.probe(), indent=2))
-    return 0
+    except OSError as exc:
+        print(f"asma-watchdog: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0 if result["healthy"] else 1
 
 
 if __name__ == "__main__":

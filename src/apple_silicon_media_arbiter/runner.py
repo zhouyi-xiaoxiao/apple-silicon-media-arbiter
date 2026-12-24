@@ -1,15 +1,16 @@
 """Run queued ComfyUI jobs, borrowing the model server's memory when needed."""
 from __future__ import annotations
 
-import contextlib
 import json
+import math
 import time
 from typing import Any, Optional
 
 from .comfy_watchdog import WorkflowCancelled
 from .config import ArbiterConfig, ConfigError
 from .lockfile import LockBusy
-from .memory import MemorySnapshot, refusal_reason, wait_until
+from .memory import MemorySnapshot, refusal_reason, too_large, undecidable, wait_until
+from .proc import parse_json
 from .services import ServiceError, connect
 from .store import SQLiteJobStore
 
@@ -27,8 +28,6 @@ class JobRunner:
     """
 
     def __init__(self, config: ArbiterConfig, store: SQLiteJobStore) -> None:
-        if config.comfy is None:
-            raise ConfigError("comfy.url is not configured")
         if config.llm is not None and config.llm.yield_policy != "none":
             missing = config.llm.missing_for_control()
             if missing:
@@ -36,9 +35,7 @@ class JobRunner:
                                   '(or set llm.yield_policy to "none")')
         self.config = config
         self.store = store
-        self.arbiter, self.llm, comfy = connect(config)
-        assert comfy is not None
-        self.comfy = comfy
+        self.arbiter, self.llm, self.comfy = connect(config)
         self._llm_stopped = False
         # Memory data from before this moment no longer describes the machine.
         self._changed_at = 0.0
@@ -47,10 +44,15 @@ class JobRunner:
 
     def run(self, max_jobs: int = 0) -> dict[str, Any]:
         """Recover if needed, run queued jobs, and restore the model server."""
+        if self.comfy is None:
+            raise ConfigError("comfy.url is not configured")
         return self._session("media_run", max_jobs)
 
     def recover(self) -> dict[str, Any]:
-        """Clean up after a process that died, without running jobs."""
+        """Clean up after a process that died, without running jobs.
+
+        Works without a ComfyUI, for those who only use the profile switcher.
+        """
         return self._session("recovery", None)
 
     def _session(self, reason: str, max_jobs: Optional[int]) -> dict[str, Any]:
@@ -74,7 +76,10 @@ class JobRunner:
     # -- recovery ---------------------------------------------------------
 
     def _recover_jobs(self, recovered: list[dict[str, str]]) -> None:
-        for job in self.store.unfinished():
+        unfinished = self.store.unfinished()
+        if unfinished and self.comfy is None:
+            raise ServiceError("jobs were interrupted, but comfy.url is not configured")
+        for job in unfinished:
             if job["prompt_id"]:
                 self._cancel_prompt(job["prompt_id"])
                 # ComfyUI may have finished it after the arbiter died.
@@ -86,8 +91,13 @@ class JobRunner:
             if job["status"] == "cancelled":
                 self.store.update(job["id"], prompt_id=None)
                 continue
-            recovered.append({"id": job["id"], "status": self._retry_or_fail(
-                job, "the arbiter stopped while this job was running")})
+            if job["attempts"] < self.config.max_attempts:
+                self.store.put_back(job["id"])
+            else:  # it may be what brings us, or ComfyUI, down
+                self.store.update(job["id"], preserve_cancelled=True, status="failed", error_json={
+                    "error": f"interrupted while it was running ({job['attempts']} attempts)"})
+            recovered.append({"id": job["id"],
+                              "status": (self.store.get(job["id"]) or job)["status"]})
 
     def _cancel_prompt(self, prompt_id: str) -> None:
         """Cancel a prompt and wait for ComfyUI to let go of it."""
@@ -99,15 +109,6 @@ class JobRunner:
                 raise ServiceError("ComfyUI is still working on a cancelled workflow, "
                                    "or does not say whether it is")
             time.sleep(0.2)
-
-    def _retry_or_fail(self, job: dict[str, Any], why: str) -> str:
-        """Queue a job again, but not forever: it may be what brings us down."""
-        if job["attempts"] < self.config.max_attempts:
-            self.store.put_back(job["id"])
-        else:
-            self.store.update(job["id"], preserve_cancelled=True, status="failed",
-                              error_json={"error": f"{why} ({job['attempts']} attempts)"})
-        return str((self.store.get(job["id"]) or job)["status"])
 
     def _settle(self) -> bool:
         if not self.arbiter.yield_path.exists():
@@ -150,44 +151,46 @@ class JobRunner:
             job = self.store.next_queued()
             if job is None:
                 return
-            reason = None
+            stop = None  # why no further job is started
             try:
-                params = json.loads(job["params_json"])
-                reason = self._admit(params["need_gb"])
-                if reason is None:
-                    self._execute(job, params["workflow"])
-            except NeverFits as exc:
+                workflow, need_gb = _order(job)
+                stop = self._admit(need_gb)
+                if stop is None:
+                    stop = self._execute(job, workflow)
+                else:
+                    self.store.put_back(job["id"], count_attempt=False)
+            except Unrunnable as exc:
                 self.store.update(job["id"], preserve_cancelled=True, status="failed",
                                   error_json={"error": str(exc)})
             except BaseException:
                 self._give_back(job)
                 raise
-            if reason is not None:
-                self.store.put_back(job["id"], count_attempt=False)
             done = self.store.get(job["id"]) or job
             report["jobs"].append({"id": job["id"], "status": done["status"],
                                    "error": json.loads(done["error_json"] or "null")})
             self._changed_at = time.time()
             if done["status"] == "failed":
                 report["ok"] = False
-            if reason is not None or done["status"] == "queued":
-                report.update(ok=False, reason=reason or "ComfyUI went away; the job stays queued")
+            if stop is not None:
+                report.update(ok=False, reason=stop)
                 return
 
     def _give_back(self, job: dict[str, Any]) -> None:
         """Interrupted by a signal or a service error: undo the claim."""
         current = self.store.get(job["id"]) or job
         if current["prompt_id"]:
-            with contextlib.suppress(ServiceError):
+            try:
                 self._cancel_prompt(current["prompt_id"])
+            except ServiceError:
+                return  # it may still be running, so leave it to recovery
         self.store.put_back(job["id"], count_attempt=False)
 
     def _admit(self, need_gb: float) -> Optional[str]:
         """Make room for a job. Returns why that was not possible, or None."""
         limits = self.config.limits
-        if limits is not None and need_gb + limits.overhead_gb > limits.hard_cap_gb:
-            raise NeverFits(f"{need_gb:g} GB + {limits.overhead_gb:g} GB overhead can never "
-                            f"fit under {limits.hard_cap_gb:g} GB")
+        never = too_large(need_gb, limits)
+        if never is not None:
+            raise Unrunnable(never)
 
         def why_not(snapshot: MemorySnapshot) -> Optional[str]:
             if snapshot.readable and snapshot.ts_epoch < self._changed_at:
@@ -209,14 +212,19 @@ class JobRunner:
         reason = why_not(wait_until(
             self.arbiter.monitor, lambda s: why_not(s) is None or s.ts_epoch >= enough,
             self.config.settle_sec))
-        if reason is None or self.llm is None or self._llm_stopped:
+        if (reason is None or self.llm is None or self._llm_stopped
+                or self.llm.config.yield_policy == "none"):
             return reason
         now = self.arbiter.monitor.read()
-        if not now.readable or limits is None:
+        if limits is None or undecidable(now, limits):
             return reason  # stopping the model server would not make it readable
+        room = limits.hard_cap_gb - limits.overhead_gb
+        used, model_gb = now.wired_projected_gb, self.llm.config.memory_gb or 0.0
+        if used - model_gb + need_gb > room:
+            return (f"{reason}; the model server was not stopped, because that would free only "
+                    f"about {model_gb:g} GB")
         # What is in use now is about what will be in use once the model is back.
-        comeback = max(now.wired_projected_gb, self.llm.config.memory_gb or 0.0)
-        if comeback + limits.overhead_gb > limits.hard_cap_gb:
+        if max(used, model_gb) > room:
             return (f"{reason}; the model server was not stopped, because it might not fit "
                     "again afterwards")
         outcome = self.arbiter.yield_llm(self.llm.config.yield_policy,
@@ -227,7 +235,8 @@ class JobRunner:
         self._changed_at = time.time()
         return settled()
 
-    def _execute(self, job: dict[str, Any], workflow: dict[str, Any]) -> None:
+    def _execute(self, job: dict[str, Any], workflow: dict[str, Any]) -> Optional[str]:
+        """Run a job. Returns why no other job can follow it now, or None."""
         client = self.comfy.runner(
             stop_comfy=self.comfy.try_free,
             on_submit=lambda prompt_id: self.store.update(job["id"], prompt_id=prompt_id))
@@ -235,22 +244,44 @@ class JobRunner:
             item = client.run(workflow, job["kind"],
                               cancelled=lambda: self.store.is_cancelled(job["id"]))
         except WorkflowCancelled:
-            self.store.update(job["id"], prompt_id=None)
-            return
+            pass
         except (RuntimeError, OSError, ValueError) as exc:
-            if self.comfy.reachable():
-                self.store.update(job["id"], preserve_cancelled=True, status="failed",
-                                  error_json={"error": str(exc)})
-            else:
-                self._retry_or_fail(job, f"ComfyUI stopped answering: {exc}")
-            return
-        self._finish(job, item)
+            if not self.comfy.reachable():
+                # It may still be at work. The job stays "running", so that the next
+                # run cancels it or takes over its result, as after a crash.
+                return f"ComfyUI stopped answering ({exc}); the next run takes care of this job"
+            self.store.update(job["id"], preserve_cancelled=True, status="failed",
+                              error_json={"error": str(exc)})
+        else:
+            self._finish(job, item)
+            return None
+        # ComfyUI may still be working on it, and the next job must not run beside it.
+        given_up = self.store.get(job["id"]) or job
+        if given_up["prompt_id"]:
+            try:
+                self._cancel_prompt(given_up["prompt_id"])
+            except ServiceError as exc:
+                return str(exc)
+        if given_up["status"] == "cancelled":
+            self.store.update(job["id"], prompt_id=None)  # the cancel has been carried out
+        return None
 
     def _finish(self, job: dict[str, Any], item: dict[str, Any]) -> None:
         self.store.update(job["id"], preserve_cancelled=True, status="done", progress=1.0,
                           artifacts_json=item.get("outputs") or {})
 
 
-class NeverFits(RuntimeError):
-    """A job is larger than the hard cap, whatever else is running."""
+class Unrunnable(RuntimeError):
+    """A job that cannot run, whatever else is running."""
 
+
+def _order(job: dict[str, Any]) -> tuple[dict[str, Any], float]:
+    """The workflow of a job and the memory it needs; anybody may have queued it."""
+    try:
+        params = parse_json(job["params_json"])
+        workflow, need_gb = params["workflow"], float(params["need_gb"])
+        if isinstance(workflow, dict) and math.isfinite(need_gb) and need_gb > 0:
+            return workflow, need_gb
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    raise Unrunnable("the job has no valid workflow and need_gb")

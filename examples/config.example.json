@@ -2,7 +2,7 @@
   "state_dir": "~/.asma",
   "memory": {
     "overhead_gb": 3,
-    "settle_sec": 10
+    "settle_sec": 30
   },
   "llm": {
     "health_url": "http://127.0.0.1:8080/health",

@@ -1,25 +1,34 @@
 """Lock, job store, ComfyUI client, watchdog and profile switcher."""
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import os
 import signal
+import socketserver
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from apple_silicon_media_arbiter import comfy_watchdog, services, watchdog
-from apple_silicon_media_arbiter.comfy_watchdog import ComfyWorkflowRunner, WorkflowFailed
-from apple_silicon_media_arbiter.config import ArbiterConfig, ComfyConfig
+from apple_silicon_media_arbiter import comfy_watchdog, services, switcher, watchdog
+from apple_silicon_media_arbiter.arbiter import status
+from apple_silicon_media_arbiter.comfy_watchdog import (ComfyWorkflowRunner, WorkflowCancelled,
+                                                        WorkflowFailed)
+from apple_silicon_media_arbiter.config import (ArbiterConfig, ComfyConfig, ConfigError,
+                                                LLMConfig)
 from apple_silicon_media_arbiter.lockfile import (SwitchLockCoordinator, lock_is_held,
                                                   read_marker)
 from apple_silicon_media_arbiter.memory import MemoryLimits, MemorySnapshot
+from apple_silicon_media_arbiter.runner import JobRunner
 from apple_silicon_media_arbiter.store import SQLiteJobStore
 from apple_silicon_media_arbiter.switcher import ProfileSwitcher
 from apple_silicon_media_arbiter.watchdog import LLMWatchdog
@@ -30,6 +39,28 @@ class TempCase(unittest.TestCase):
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         self.dir = Path(holder.name)
+
+
+class PlentyOfMemory:
+    seq = 0
+
+    def read(self) -> MemorySnapshot:
+        self.seq += 1
+        return MemorySnapshot(time.time(), self.seq, 10, 0, 0, "GREEN", True, True, "x")
+
+
+@contextlib.contextmanager
+def server_that_answers(raw: bytes):
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            self.request.recv(65536)
+            self.request.sendall(raw)
+    with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}/health"
+        finally:
+            server.shutdown()
 
 
 class LockTests(TempCase):
@@ -134,6 +165,35 @@ class ComfyClientTests(unittest.TestCase):
         with self.assertRaises(WorkflowFailed):
             self.run_with({"history": {}, "queue": {"queue_running": [], "queue_pending": []}})
 
+    def test_workflow_is_followed_even_if_the_answer_to_its_submission_is_lost(self) -> None:
+        for loss in (TimeoutError(), ConnectionResetError(), ValueError("not JSON")):
+            sent = []
+
+            def fake(url, method="GET", payload=None, timeout=10.0):
+                if url.endswith("/prompt"):
+                    sent.append(payload["prompt_id"])
+                    raise loss
+                if "/history/" in url:
+                    return {sent[0]: {"outputs": {"1": {}}}} if url.endswith(sent[0]) else {}
+                return {"queue_running": [], "queue_pending": []}
+            with self.subTest(loss), patch.object(comfy_watchdog, "http_json", side_effect=fake):
+                item = ComfyWorkflowRunner("http://127.0.0.1:9", None).run({"1": {}})
+                self.assertEqual(item, {"outputs": {"1": {}}})
+
+    def test_workflow_that_was_not_accepted_is_an_error_at_once(self) -> None:
+        for error in (urllib.error.HTTPError("http://x", 400, "invalid prompt", {}, None),
+                      urllib.error.URLError(ConnectionRefusedError())):
+            with patch.object(comfy_watchdog, "http_json", side_effect=error) as http, \
+                    self.assertRaises(type(error)):
+                ComfyWorkflowRunner("http://127.0.0.1:9", None).run({"1": {}})
+            self.assertEqual(http.call_count, 1)
+
+    def test_job_cancelled_before_its_submission_is_not_submitted(self) -> None:
+        with patch.object(comfy_watchdog, "http_json") as http, \
+                self.assertRaises(WorkflowCancelled):
+            ComfyWorkflowRunner("http://127.0.0.1:9", None).run({"1": {}}, cancelled=lambda: True)
+        http.assert_not_called()
+
     def test_cancel_leaves_other_prompts_alone(self) -> None:
         posted = []
 
@@ -158,6 +218,97 @@ class ComfyReachableTests(unittest.TestCase):
         self.assertFalse(self.reachable(urllib.error.URLError(ConnectionRefusedError()), {}))
 
 
+class JobTests(TempCase):
+    """JobRunner against a ComfyUI that stops answering some or all requests."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.running, self.interrupted, self.history = [], [], {}
+        self.unanswered: tuple = ()  # requests that fail, by a part of their URL
+        self.errors = iter(())  # what they fail with, before it is always a timeout
+        self.config = ArbiterConfig(self.dir / "c.json", self.dir, MemoryLimits(60, 64, 1),
+                                    settle_sec=0.2, comfy=ComfyConfig("http://127.0.0.1:9"))
+        self.store = SQLiteJobStore(self.dir / "jobs.db")
+        self.addCleanup(self.store.close)
+        self.job = self.enqueue(need_gb=1)
+        for target, name, new in (
+                (ArbiterConfig, "monitor", lambda _: PlentyOfMemory()),
+                (comfy_watchdog, "http_json", self.comfyui), (services, "http_json", self.comfyui),
+                (comfy_watchdog.time, "sleep", lambda _: None)):
+            patcher = patch.object(target, name, new)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def enqueue(self, need_gb: float) -> str:
+        return self.store.enqueue("image", "m", "c", str(need_gb), {
+            "workflow": {"1": {}}, "need_gb": need_gb})["id"]
+
+    def comfyui(self, url, method="GET", payload=None, timeout=10.0):
+        if self.running and any(part in url for part in self.unanswered):
+            raise next(self.errors, TimeoutError())
+        if url.endswith("/prompt"):
+            self.running.append(payload["prompt_id"])
+            return {"prompt_id": payload["prompt_id"]}
+        if url.endswith("/interrupt"):
+            self.interrupted.append(payload["prompt_id"])
+            self.running.remove(payload["prompt_id"])
+        if "/history/" in url:
+            return self.history
+        return {"queue_running": [[0, prompt] for prompt in self.running], "queue_pending": []}
+
+    def test_job_that_is_given_up_does_not_keep_running_in_comfyui(self) -> None:
+        self.unanswered = ("/history/",)
+        report = JobRunner(self.config, self.store).run()
+        self.assertEqual([entry["status"] for entry in report["jobs"]], ["failed"], report)
+        self.assertEqual((self.running, self.interrupted),
+                         ([], [self.store.get(self.job)["prompt_id"]]))
+
+    def test_job_of_a_silent_comfyui_is_neither_forgotten_nor_run_twice(self) -> None:
+        self.unanswered = ("http",)
+        report = JobRunner(self.config, self.store).run()
+        self.assertIn("stopped answering", report["reason"])
+        self.assertTrue(status(self.config)["needs_recovery"])
+        self.unanswered = ()
+        self.history = {self.running[0]: {"outputs": {}, "status": {"status_str": "success"}}}
+        self.assertEqual(JobRunner(self.config, self.store).recover()["recovered_jobs"],
+                         [{"id": self.job, "status": "done"}])
+        self.assertFalse(status(self.config)["needs_recovery"])
+        self.assertEqual(JobRunner(self.config, self.store).run()["jobs"], [])
+
+    def test_job_is_queued_again_if_comfyui_is_gone_too_as_after_a_reboot(self) -> None:
+        self.unanswered = ("http",)
+        JobRunner(self.config, self.store).run()
+        self.errors = itertools.repeat(ConnectionRefusedError())
+        report = JobRunner(self.config, self.store).recover()
+        self.assertEqual((report["ok"], report["recovered_jobs"]),
+                         (True, [{"id": self.job, "status": "queued"}]))
+
+    def test_interrupted_job_is_not_forgotten_while_comfyui_is_silent(self) -> None:
+        self.unanswered, self.errors = ("http",), iter([KeyboardInterrupt()])
+        with self.assertRaises(KeyboardInterrupt):
+            JobRunner(self.config, self.store).run()
+        job = self.store.get(self.job)
+        self.assertEqual((job["status"], job["prompt_id"]), ("running", self.running[0]))
+
+    def test_job_that_cannot_be_read_does_not_block_the_queue(self) -> None:
+        self.store.cancel(self.job)
+        workflow = {"1": {}}
+        bad = ({}, [], {"workflow": workflow}, {"workflow": [], "need_gb": 1},
+               {"workflow": workflow, "need_gb": -1}, {"workflow": workflow, "need_gb": "much"})
+        for params in bad:  # through the Python class, or by another version
+            self.store.enqueue("image", "m", "c", repr(params), params)
+        report = JobRunner(self.config, self.store).run()
+        self.assertEqual([entry["status"] for entry in report["jobs"]], ["failed"] * len(bad))
+
+    def test_reason_leaves_out_a_model_server_that_may_not_be_stopped(self) -> None:
+        self.store.cancel(self.job)
+        self.enqueue(need_gb=55)
+        self.config.llm = LLMConfig("http://127.0.0.1:9/health", yield_policy="none")
+        reason = JobRunner(self.config, self.store).run()["reason"]
+        self.assertIn("does not fit", reason)
+        self.assertNotIn("model server", reason)
+
+
 class SharedLockTests(TempCase):
     def test_all_tools_follow_asma_config(self) -> None:
         path = self.dir / "elsewhere.json"
@@ -167,13 +318,41 @@ class SharedLockTests(TempCase):
             self.assertEqual(ArbiterConfig.load().state_dir, self.dir / "state")
             self.assertEqual(LLMWatchdog().state_dir, self.dir / "state")
 
+    def test_relative_paths_in_the_file_do_not_depend_on_the_current_directory(self) -> None:
+        path = self.dir / "config.json"
+        path.write_text(json.dumps({"state_dir": "state", "memory": {"json_path": "m.json"}}))
+        config = ArbiterConfig.load(path, env={})
+        self.assertEqual(config.state_dir, self.dir / "state")
+        self.assertEqual(config.monitor().governor_path, self.dir / "m.json")
+        path.write_text(json.dumps({"memory": {"json_path": "direct"}}))
+        self.assertIsNone(ArbiterConfig.load(path, env={}).monitor().governor_path)
+
+
+class HealthTests(TempCase):
+    def test_model_server_and_watchdog_read_an_answer_the_same_way(self) -> None:
+        for code, body, status in (
+                (200, '{"status": "ok"}', "ok"), (200, "", "ok"), (200, "OK", "ok"),
+                (200, '{"status": "no slot available"}', "ok"), (503, "", "loading"),
+                (200, '{"status": "loading model"}', "loading"),
+                (200, '{"status": "error"}', "unknown"), (500, "", "unknown"),
+                (200, "cut off", "unknown"), (0, "", "unknown")):
+            length = 1000 if body == "cut off" else len(body)
+            raw = f"HTTP/1.1 {code} X\r\nContent-Length: {length}\r\n\r\n{body}".encode()
+            with self.subTest(code=code, body=body), \
+                    server_that_answers(raw if code else b"garbage\r\n") as url:
+                service = services.LLMService(LLMConfig(url), self.dir / "llm.log")
+                self.assertEqual(service.health()["status"], status)
+                probe = LLMWatchdog(self.dir / "none.json").probe(url)
+                self.assertEqual((probe["healthy"], probe.get("loading", False)),
+                                 (status == "ok", status == "loading"))
+
 
 class WatchdogTests(TempCase):
-    def watchdog(self, configured: bool = True) -> LLMWatchdog:
+    def watchdog(self, configured: bool = True, **llm) -> LLMWatchdog:
         path = self.dir / "config.json"
-        path.write_text(json.dumps({"llm": {
+        path.write_text(json.dumps({"memory": {"json_path": str(self.dir / "missing.json")}, "llm": {
             "health_url": "http://127.0.0.1:9/health", "start": ["/usr/bin/true"],
-            "stop": ["/usr/bin/true"], "memory_gb": 1}} if configured else {}))
+            "stop": ["/usr/bin/true"], "memory_gb": 1, **llm}} if configured else {}))
         return LLMWatchdog(path)
 
     def once(self, dog: LLMWatchdog, error: Exception):
@@ -192,6 +371,50 @@ class WatchdogTests(TempCase):
         self.assertEqual([self.once(dog, TimeoutError())["restarted"] for _ in range(3)],
                          [False, False, True])
 
+    def test_error_status_is_a_failed_probe_not_a_reason_to_restart_at_once(self) -> None:
+        dog = self.watchdog()
+        with patch.object(watchdog, "http_json", return_value={"status": "error"}), \
+                patch.object(dog, "_restart", side_effect=lambda r: {**r, "restarted": True}):
+            self.assertEqual([dog.run_once()["restarted"] for _ in range(3)],
+                             [False, False, True])
+
+    def test_after_six_restarts_in_an_hour_one_every_quarter_of_an_hour(self) -> None:
+        dog, now, restarts = self.watchdog(), [1e9], []
+        with patch.object(watchdog.time, "time", lambda: now[0]), patch.object(dog, "_save"):
+            for minute in range(180):
+                if dog.restart_allowed():
+                    restarts.append(minute)
+                now[0] += 60
+        self.assertEqual(restarts, [0, 1, 2, 3, 4, 5, *range(21, 180, 15)])
+
+    def test_loading_may_take_as_long_as_the_configured_start(self) -> None:
+        for timeout, loading in ((900, True), (300, None)):
+            dog = self.watchdog(start_timeout_sec=timeout)
+            dog.state["loading_since"] = time.time() - 400
+            with patch.object(watchdog, "http_json", return_value={"status": "loading"}):
+                self.assertEqual(dog.probe().get("loading"), loading)
+
+    def test_server_that_could_not_be_started_again_is_not_stopped(self) -> None:
+        stopped = self.dir / "stopped"
+        with server_that_answers(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n") as url:
+            dog = self.watchdog(health_url=url, stop=["/usr/bin/touch", str(stopped)])
+            results = [dog.run_once() for _ in range(3)]
+        self.assertIn("no fresh, valid memory data", results[-1]["restart_skipped"])
+        self.assertFalse(stopped.exists() or (self.dir / "yield.json").exists())
+
+    def test_damaged_state_file_is_ignored(self) -> None:
+        for content in ("[]", "null", "{", "[" * 200_000):
+            (self.dir / "watchdog_state.json").write_text(content)
+            with self.subTest(content[:9]):
+                self.assertFalse(self.once(self.watchdog(False), TimeoutError())["healthy"])
+
+    def test_exit_code_says_whether_the_server_is_healthy(self) -> None:
+        self.watchdog()
+        for answer, code in (({"status": "ok"}, 0), ({"status": "loading"}, 1)):
+            with patch.object(watchdog, "http_json", return_value=answer), \
+                    contextlib.redirect_stdout(None):
+                self.assertEqual(watchdog.main(["--config", str(self.dir / "config.json")]), code)
+
     def test_http_503_means_loading(self) -> None:
         error = urllib.error.HTTPError("http://x", 503, "loading", {}, None)
         self.assertTrue(self.once(self.watchdog(), error).get("loading"))
@@ -209,29 +432,29 @@ class SwitcherTests(TempCase):
     def setUp(self) -> None:
         super().setUp()
         self.path = self.dir / "config.json"
-        self.path.write_text(json.dumps({"active_profile": "a", "profiles": {
-            "a": {"memory_gb": 1}, "b": {"memory_gb": 1}, "huge": {"memory_gb": 90},
-            "broken": {"memory_gb": 1}}, "memory": {"settle_sec": 0.5}}))
+        self.config = {"state_dir": str(self.dir), "profiles": {
+            "b": {"memory_gb": 1}, "a": {"memory_gb": 1}, "huge": {"memory_gb": 90},
+            "large": {"memory_gb": 55}, "broken": {"memory_gb": 1}},
+            "memory": {"settle_sec": 0.5}, "active_profile": "a"}
+        self.path.write_text(json.dumps(self.config))
         self.running = "a"
+        self.stops = 0
 
-    def switcher(self) -> ProfileSwitcher:
-        class Monitor:
-            seq = 0
-
-            def read(self) -> MemorySnapshot:
-                self.seq += 1
-                return MemorySnapshot(time.time(), self.seq, 10, 0, 0, "GREEN", True, True, "x")
-
+    def switcher(self, monitor=None) -> ProfileSwitcher:
         def start(profile) -> None:
             name = json.loads(self.path.read_text())["active_profile"]
             self.running = None if name == "broken" else name
+
+        def stop() -> None:
+            self.running = None
+            self.stops += 1
 
         def health():
             if self.running:
                 return {"healthy": True, "status": "ok"}
             return {"healthy": False, "status": "failed"}
-        return ProfileSwitcher(self.path, health=health, start=start, monitor=Monitor(),
-                               stop=lambda: setattr(self, "running", None),
+        return ProfileSwitcher(self.path, health=health, start=start, stop=stop,
+                               monitor=monitor or PlentyOfMemory(),
                                limits=MemoryLimits(60, 64, 1), retry_sec=0)
 
     def test_switches(self) -> None:
@@ -240,11 +463,63 @@ class SwitcherTests(TempCase):
         self.assertFalse((self.dir / "yield.json").exists())
 
     def test_rolls_back(self) -> None:
-        for target in ("huge", "broken"):
+        for target in ("large", "broken"):
             with self.subTest(target):
                 self.assertEqual(self.switcher().use(target)["state"], "rolled_back")
                 self.assertEqual(self.running, "a")
                 self.assertEqual(self.switcher().list_profiles()["active_profile"], "a")
+
+    def test_running_model_is_not_stopped_for_one_that_cannot_start(self) -> None:
+        unreadable = MemorySnapshot(0, 0, float("inf"), 0, 0, "UNKNOWN", False, False, "x", "gone")
+        before = self.path.read_text()
+        for target, monitor, why in (
+                ("huge", None, "can never fit"),
+                ("b", SimpleNamespace(read=lambda: unreadable), "gone")):
+            with self.subTest(target):
+                result = self.switcher(monitor).use(target)
+                self.assertEqual((result["ok"], result["code"]), (False, "refused"))
+                self.assertIn(why, result["error"])
+        self.config["profiles"]["typo"] = {"memory_gb": 1, "start": "llama-server -m x"}
+        self.path.write_text(json.dumps(self.config))
+        with self.assertRaises(ConfigError):
+            self.switcher().use("typo")
+        self.assertEqual((self.running, self.stops), ("a", 0))
+        self.assertEqual(json.loads(self.path.read_text())["active_profile"],
+                         json.loads(before)["active_profile"])
+
+    def test_nothing_is_stopped_or_owed_if_the_choice_cannot_be_saved(self) -> None:
+        for owed in (False, True):
+            if owed:  # by somebody who was killed earlier
+                (self.dir / "yield.json").write_text("{}")
+            with self.subTest(owed=owed), self.assertRaises(PermissionError), patch.object(
+                    switcher, "atomic_write_json", side_effect=PermissionError("read-only")):
+                self.switcher().use("b")
+            self.assertEqual((self.running, self.stops), ("a", 0))
+            self.assertEqual((self.dir / "yield.json").exists(), owed)
+
+    def test_switch_that_had_to_wait_goes_by_the_file_as_it_is_afterwards(self) -> None:
+        acquire = SwitchLockCoordinator.acquire
+
+        def after_another_switch(lock, state="switching"):
+            self.path.write_text(json.dumps({**self.config, "active_profile": "b"}))
+            self.running = "b"
+            return acquire(lock, state)
+        with patch.object(SwitchLockCoordinator, "acquire", after_another_switch):
+            self.assertEqual(self.switcher().use("broken")["state"], "rolled_back")
+        self.assertEqual(self.running, "b")
+        self.assertEqual(self.switcher().list_profiles()["active_profile"], "b")
+
+    def test_config_file_keeps_its_layout_and_its_place(self) -> None:
+        real = self.dir / "dotfiles.json"
+        real.write_text(json.dumps(self.config))
+        real.chmod(0o644)
+        self.path.unlink()
+        self.path.symlink_to(real)
+        self.assertTrue(self.switcher().use("b")["ok"])
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(real.stat().st_mode & 0o777, 0o644)
+        expected = {**self.config, "active_profile": "b", "model_name": "b"}
+        self.assertEqual(real.read_text(), json.dumps(expected, indent=2) + "\n")
 
     def test_unconfigured_switch_is_refused(self) -> None:
         before = self.path.read_text()
