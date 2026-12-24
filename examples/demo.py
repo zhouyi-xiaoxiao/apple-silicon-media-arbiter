@@ -8,6 +8,7 @@ Uses temporary files and free ports only, and exits 0 if every step worked.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -80,24 +81,29 @@ class Playground:
         self._helper("governor", "--port", str(self.llm_port), "--comfy-port",
                      str(self.comfy_port), "--memory-json", str(self.memory_path))
         self.server = subprocess.Popen(self.config["llm"]["start"], start_new_session=True)
-        wait_for("the fake model server", self.llm_healthy)
-        wait_for("the fake ComfyUI", lambda: call(self.comfy_port, "/queue"))
-        wait_for("memory data that includes the model server", lambda: json.loads(
-            self.memory_path.read_text())["wired_projected_gb"] == 3.0)
+        try:
+            wait_for("the fake model server", self.llm_healthy)
+            wait_for("the fake ComfyUI", lambda: call(self.comfy_port, "/queue"))
+            wait_for("memory data that includes the model server", lambda: json.loads(
+                self.memory_path.read_text())["wired_projected_gb"] == 3.0)
+        except BaseException:  # leave nothing running, also after Ctrl-C
+            for process in (self.server, *self.helpers):
+                process.kill()
+            raise
         return self
 
     def __exit__(self, *exc: Any) -> None:
         try:
-            stop_llm(self.llm_port)
-        except OSError:
-            pass
-        self.server.wait(timeout=WAIT_SEC)
-        # Later model servers were started by the arbiter, not by this process.
-        wait_for("the fake model servers to exit", lambda: self.events().count(
-            "llm started") == self.events().count("llm stopped"))
-        for helper in self.helpers:
-            helper.kill()
-            helper.wait()
+            with contextlib.suppress(OSError):
+                stop_llm(self.llm_port)
+            self.server.wait(timeout=WAIT_SEC)
+            # Later model servers were started by the arbiter, not by this process.
+            wait_for("the fake model servers to exit", lambda: self.events().count(
+                "llm started") == self.events().count("llm stopped"))
+        finally:
+            for helper in self.helpers:
+                helper.kill()
+                helper.wait()
 
     def _helper(self, *args: str) -> None:
         self.helpers.append(subprocess.Popen([sys.executable, FAKES, *args]))

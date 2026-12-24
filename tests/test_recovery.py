@@ -8,9 +8,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples"))
 
+import demo  # noqa: E402
 from demo import Playground, wait_for  # noqa: E402
 from fake_services import call  # noqa: E402
 
@@ -237,9 +239,19 @@ class WatchdogRestartTest(ServiceCase):
 
 class DemoTest(unittest.TestCase):
     def test_demo(self) -> None:
-        demo = Path(__file__).parent.parent / "examples" / "demo.py"
-        done = subprocess.run([sys.executable, str(demo)], capture_output=True, timeout=900)
+        done = subprocess.run([sys.executable, demo.__file__], capture_output=True, timeout=900)
         self.assertEqual(done.returncode, 0, done.stdout.decode() + done.stderr.decode())
+
+    def test_nothing_keeps_running_if_a_service_does_not_come_up(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(demo, "WAIT_SEC", 0.5):
+            play = Playground(Path(directory))
+            play.config["llm"]["start"] = ["/bin/sleep", "600"]
+            with self.assertRaises(SystemExit):
+                play.__enter__()
+        for process in (play.server, *play.helpers):
+            self.addCleanup(process.kill)
+        self.assertEqual([process.wait(timeout=30) for process in (play.server, *play.helpers)],
+                         [-signal.SIGKILL] * 3)
 
 
 if __name__ == "__main__":

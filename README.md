@@ -13,8 +13,12 @@ Python 3.9 or newer, standard library only.
 ```sh
 git clone https://github.com/zhouyi-xiaoxiao/apple-silicon-media-arbiter
 cd apple-silicon-media-arbiter
+python3 -m venv .venv
+source .venv/bin/activate
 python3 -m pip install .
 ```
+
+A scheduler needs the full path of the commands, for example `/path/to/apple-silicon-media-arbiter/.venv/bin/asma-arbiter`.
 
 ## See it work
 
