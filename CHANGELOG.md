@@ -7,7 +7,7 @@
 - **`asma-arbiter check --probe-only` always answered `"ok": true` with exit code 0**, whatever was requested and even if memory could not be read. The README recommended this command as the check to run before starting a job. It now only looks, as before, but answers truthfully: exit 1 if the request does not fit or memory is unreadable. Affected: 0.1.0.
 - `--need-gb nan` and negative amounts were treated as 0 GB and admitted. They are now rejected.
 - Telemetry with a timestamp in the future stayed "fresh" forever, and zero or negative readings, unknown schema versions, and readings taken while the governor's GPU probe was failing were accepted. All of these now count as unreadable. The same goes for a direct probe without a valid pressure level.
-- Memory pressure was read but had no effect. Now nothing is admitted unless every pressure level that is reported is a known normal or warning level.
+- Memory pressure was read but had no effect. Now nothing is admitted unless every pressure level that is reported is a known normal or warning level, and the model server is not stopped at any other level.
 
 ### Fixed
 

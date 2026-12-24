@@ -20,6 +20,7 @@ from .lockfile import (LockBusy, SwitchLockCoordinator, atomic_write_json,
 from .memory import (MemoryLimits, MemoryMonitor, MemorySnapshot, fits_budget,
                      refusal_reason, too_large, undecidable, wait_for_fresh_memory, wait_until)
 from .proc import parse_json
+from .store import UNFINISHED
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_BUSY = 0, 1, 2, 5
 
@@ -301,6 +302,7 @@ def status(config: ArbiterConfig) -> dict[str, Any]:
     held = lock_is_held(lock_path)
     owed = (config.state_dir / "yield.json").exists()
     jobs: Optional[dict[str, int]] = {}
+    unfinished = False
     database = config.state_dir / "jobs.db"
     if database.exists():
         try:
@@ -308,10 +310,15 @@ def status(config: ArbiterConfig) -> dict[str, Any]:
             with contextlib.closing(connection):
                 jobs = {row[0]: row[1] for row in connection.execute(
                     "SELECT status,COUNT(*) FROM jobs GROUP BY status")}
+                unfinished = "running" in jobs or connection.execute(
+                    f"SELECT 1 FROM jobs WHERE {UNFINISHED} LIMIT 1").fetchone() is not None
+        except sqlite3.OperationalError as exc:
+            if "no such column" not in str(exc):  # a database of 0.1.0
+                jobs = None
         except sqlite3.Error:
             jobs = None
     # Asked again, in case a run began after the first look.
-    abandoned = (owed or "running" in (jobs or {})) and not (held or lock_is_held(lock_path))
+    abandoned = (owed or unfinished) and not (held or lock_is_held(lock_path))
     return {**_snapshot_json(snapshot), **_limits_json(config.limits),
             "state_dir": str(config.state_dir), "lock_held": held,
             "lock": read_marker(lock_path) if held else None,

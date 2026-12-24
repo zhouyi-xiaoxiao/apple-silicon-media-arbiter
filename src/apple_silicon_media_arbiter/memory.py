@@ -260,11 +260,13 @@ def too_large(need_gb: float, limits: Optional[MemoryLimits]) -> Optional[str]:
 
 
 def undecidable(snapshot: MemorySnapshot, limits: Optional[MemoryLimits]) -> Optional[str]:
-    """Explain why nothing can be admitted for lack of data, or return None."""
+    """Explain why nothing at all can be admitted at the moment, or return None."""
     if limits is None:
         return "installed memory is unknown and no hard cap is configured"
     if not snapshot.readable or not _finite(snapshot.wired_projected_gb):
         return snapshot.error or "memory is unreadable"
+    if snapshot.pressure not in ADMITTING_PRESSURE:
+        return f"memory pressure is {snapshot.pressure}"
     return None
 
 
@@ -274,8 +276,6 @@ def refusal_reason(snapshot: MemorySnapshot, need_gb: float, commit_floor_gb: fl
     no_data = undecidable(snapshot, limits)
     if no_data is not None or limits is None:
         return no_data
-    if snapshot.pressure not in ADMITTING_PRESSURE:
-        return f"memory pressure is {snapshot.pressure}"
     if fits_budget(snapshot, need_gb, commit_floor_gb, limits.soft_target_gb,
                    limits.hard_cap_gb, limits.overhead_gb):
         return None

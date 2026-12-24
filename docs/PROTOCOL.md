@@ -1,18 +1,18 @@
 # Coordination protocol
 
-All files are in the state directory: `--state-dir`, `ASMA_STATE_DIR`, `state_dir` in the config file (relative to that file), or else the directory of the config file (`~/.asma` by default).
+All files are in the state directory: `--state-dir`, `ASMA_STATE_DIR`, `state_dir` in the config file (relative to that file), or else the directory of the config file (`~/.asma` by default). `ASMA_STATE_DIR` has to be an absolute path.
 
 ## `model_switch.lock`
 
 Whoever holds an exclusive `flock` on this file may stop or start the model server and run jobs. The file is never unlinked or replaced, because a lock on a deleted inode excludes nobody.
 
-The holder keeps a JSON marker in the file with `owner_pid`, `owner`, `reason`, `state`, `started_at`, `heartbeat_at` and `"protocol": "flock"`. It is rewritten every two seconds, in place, in one write padded with spaces, so readers never see a partial document. The marker is information. The `flock` is the lock: when the holder dies, the kernel releases it, and the marker it leaves behind has no effect.
+The holder keeps a JSON marker in the file with `owner_pid`, `owner`, `reason`, `state`, `started_at`, `heartbeat_at` and `"protocol": "flock"`. It is rewritten every two seconds, in place, in one write padded with spaces, so readers never see a partial document. The marker is information. The `flock` is the lock: when the holder dies, the kernel releases it, and the marker it leaves behind has no effect. If the holder dies while it starts a command, the new process keeps the inherited lock until it has executed that command, so wait a few seconds before you give up.
 
 Programs that write a marker without holding the `flock` are respected too, if the marker has no `protocol` field, its `owner_pid` is alive and its `heartbeat_at` is less than 60 seconds old.
 
 ## `yield.json`
 
-Present if and only if the model server was stopped and has to be started again. Fields: `state`, `reason`, `owner_pid`, `started_at`, `heartbeat_at`.
+Present from just before the model server is stopped until it is healthy again. If the lock is free and this file exists, a restart is owed. Fields: `state`, `reason`, `owner_pid`, `started_at`, `heartbeat_at`.
 
 | `state` | written | what recovery does if the owner died here |
 | --- | --- | --- |

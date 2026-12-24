@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+# Somebody was working on it. A cancelled job keeps its prompt until ComfyUI has let go of it.
+UNFINISHED = "status='running' OR (status='cancelled' AND prompt_id IS NOT NULL)"
+
+
 class SQLiteJobStore:
     """WAL-backed queue with idempotency and cancellation preservation."""
 
@@ -105,9 +109,7 @@ class SQLiteJobStore:
 
     def unfinished(self) -> list[dict[str, Any]]:
         """Jobs that somebody was working on, including cancels not yet carried out."""
-        rows = self._connection.execute(
-            "SELECT * FROM jobs WHERE status='running' "
-            "OR (status='cancelled' AND prompt_id IS NOT NULL)").fetchall()
+        rows = self._connection.execute(f"SELECT * FROM jobs WHERE {UNFINISHED}").fetchall()
         return [dict(row) for row in rows]
 
     def counts(self) -> dict[str, int]:

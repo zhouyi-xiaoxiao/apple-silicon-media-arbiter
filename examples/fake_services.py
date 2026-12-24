@@ -91,6 +91,9 @@ def run_llm(port: int, events: Path, delay: float) -> None:
 
 
 def stop_llm(port: int) -> None:
+    """Good enough for a demo. A real stop command has to end the process, because a
+    server that has not opened its port yet does not hear this request.
+    """
     try:
         call(port, "/shutdown", {})
     except urllib.error.URLError:

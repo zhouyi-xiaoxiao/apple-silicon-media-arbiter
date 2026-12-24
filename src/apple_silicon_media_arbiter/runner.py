@@ -18,6 +18,10 @@ from .store import SQLiteJobStore
 # How long ComfyUI gets to unload its models before the model server is stopped.
 FREE_GRACE_SEC = 3.0
 
+# How long to wait for the lock. If an arbiter is killed while it starts a command,
+# the new process holds the lock for a moment, until it has become that command.
+LOCK_WAIT_SEC = 10.0
+
 
 class JobRunner:
     """One pass over the queue, under the lock.
@@ -58,7 +62,8 @@ class JobRunner:
     def _session(self, reason: str, max_jobs: Optional[int]) -> dict[str, Any]:
         report: dict[str, Any] = {"ok": True, "jobs": [], "recovered_jobs": []}
         try:
-            with self.arbiter.exclusive(reason, retry_sec=1.0):
+            with self.arbiter.exclusive(reason, retry_sec=LOCK_WAIT_SEC):
+                self._changed_at = time.time()
                 try:
                     self._llm_stopped = self._settle()
                     self._recover_jobs(report["recovered_jobs"])
@@ -183,6 +188,7 @@ class JobRunner:
                 self._cancel_prompt(current["prompt_id"])
             except ServiceError:
                 return  # it may still be running, so leave it to recovery
+            self.store.update(job["id"], prompt_id=None)
         self.store.put_back(job["id"], count_attempt=False)
 
     def _admit(self, need_gb: float) -> Optional[str]:
@@ -191,6 +197,15 @@ class JobRunner:
         never = too_large(need_gb, limits)
         if never is not None:
             raise Unrunnable(never)
+
+        if self.llm is not None and not self._llm_stopped:
+            # A model that is being loaded does not show in the memory data yet.
+            deadline = time.monotonic() + self.llm.config.start_timeout_sec
+            while self.llm.health()["status"] == "loading":
+                if time.monotonic() >= deadline:
+                    return "the model server is still loading"
+                time.sleep(0.5)
+                self._changed_at = time.time()
 
         def why_not(snapshot: MemorySnapshot) -> Optional[str]:
             if snapshot.readable and snapshot.ts_epoch < self._changed_at:
@@ -217,7 +232,7 @@ class JobRunner:
             return reason
         now = self.arbiter.monitor.read()
         if limits is None or undecidable(now, limits):
-            return reason  # stopping the model server would not make it readable
+            return reason  # and the model server could not be started again either
         room = limits.hard_cap_gb - limits.overhead_gb
         used, model_gb = now.wired_projected_gb, self.llm.config.memory_gb or 0.0
         if used - model_gb + need_gb > room:
@@ -268,7 +283,7 @@ class JobRunner:
 
     def _finish(self, job: dict[str, Any], item: dict[str, Any]) -> None:
         self.store.update(job["id"], preserve_cancelled=True, status="done", progress=1.0,
-                          artifacts_json=item.get("outputs") or {})
+                          prompt_id=None, artifacts_json=item.get("outputs") or {})
 
 
 class Unrunnable(RuntimeError):

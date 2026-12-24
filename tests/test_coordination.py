@@ -41,12 +41,20 @@ class TempCase(unittest.TestCase):
         self.dir = Path(holder.name)
 
 
+# Not admitting: the governor's and the kernel's high levels, a new one, and none.
+HIGH_PRESSURE = ("ORANGE_PAUSE", "CRITICAL", "PURPLE", "UNKNOWN")
+
+
 class PlentyOfMemory:
     seq = 0
 
+    def __init__(self, pressure: str = "GREEN", age_sec: float = 0) -> None:
+        self.pressure, self.age_sec = pressure, age_sec
+
     def read(self) -> MemorySnapshot:
         self.seq += 1
-        return MemorySnapshot(time.time(), self.seq, 10, 0, 0, "GREEN", True, True, "x")
+        return MemorySnapshot(time.time() - self.age_sec, self.seq, 10, 0, 0, self.pressure,
+                              True, True, "x")
 
 
 @contextlib.contextmanager
@@ -231,8 +239,9 @@ class JobTests(TempCase):
         self.store = SQLiteJobStore(self.dir / "jobs.db")
         self.addCleanup(self.store.close)
         self.job = self.enqueue(need_gb=1)
+        self.memory = PlentyOfMemory()
         for target, name, new in (
-                (ArbiterConfig, "monitor", lambda _: PlentyOfMemory()),
+                (ArbiterConfig, "monitor", lambda _: self.memory),
                 (comfy_watchdog, "http_json", self.comfyui), (services, "http_json", self.comfyui),
                 (comfy_watchdog.time, "sleep", lambda _: None)):
             patcher = patch.object(target, name, new)
@@ -309,7 +318,93 @@ class JobTests(TempCase):
         self.assertNotIn("model server", reason)
 
 
+    def model_server(self) -> Path:
+        """Configure one that is stopped even if busy. The file shows that it was."""
+        stopped = self.dir / "stopped"
+        self.config.llm = LLMConfig("http://127.0.0.1:9/health", start=["/usr/bin/true"],
+                                    stop=["/usr/bin/touch", str(stopped)], memory_gb=1,
+                                    yield_policy="force", stop_timeout_sec=0.1,
+                                    start_timeout_sec=0.5)
+        return stopped
+
+    def test_model_server_is_not_stopped_while_pressure_would_keep_it_from_starting(self) -> None:
+        stopped = self.model_server()
+        for pressure in HIGH_PRESSURE:
+            with self.subTest(pressure):
+                self.memory = PlentyOfMemory(pressure)
+                report = JobRunner(self.config, self.store).run()
+                self.assertEqual(report["jobs"][0]["status"], "queued", report)
+                self.assertIn(f"memory pressure is {pressure}", report["reason"])
+                self.assertFalse(stopped.exists() or (self.dir / "yield.json").exists())
+
+    def test_waits_for_a_lock_that_is_released_a_moment_later(self) -> None:
+        # A command that was being started when its arbiter was killed can hold the
+        # lock until it has replaced the process image.
+        lock = SwitchLockCoordinator(self.dir / "model_switch.lock").acquire()
+        timer = threading.Timer(2, lock.release)
+        timer.start()
+        self.addCleanup(timer.join)
+        report = JobRunner(self.config, self.store).recover()
+        self.assertTrue(report["ok"], report)
+
+    def test_memory_data_from_before_the_run_does_not_admit(self) -> None:
+        self.memory = PlentyOfMemory(age_sec=5)
+        with patch.object(ComfyWorkflowRunner, "run", lambda *a, **k: {"outputs": {}}):
+            report = JobRunner(self.config, self.store).run()
+        self.assertEqual(report["jobs"][0]["status"], "queued", report)
+
+    def test_job_waits_until_the_model_server_has_loaded(self) -> None:
+        self.model_server()
+        answers = []
+        loading = urllib.error.HTTPError("http://x", 503, "loading", {}, None)
+
+        def health(url, *args, **options):
+            if not url.endswith("/health"):
+                return self.comfyui(url, *args, **options)
+            answers.append(url)
+            if len(answers) < 4:
+                raise loading
+            return {"status": "ok"}
+        with patch.object(services, "http_json", health), \
+                patch.object(ComfyWorkflowRunner, "run", lambda *a, **k: {"outputs": {}}):
+            report = JobRunner(self.config, self.store).run()
+            self.assertEqual(report["jobs"][0]["status"], "done", report)
+            self.assertEqual(len(answers), 4)
+            answers.clear()
+            self.enqueue(need_gb=2)
+            self.config.llm.start_timeout_sec = 0
+            report = JobRunner(self.config, self.store).run()
+        self.assertEqual(report["jobs"][0]["status"], "queued", report)
+        self.assertIn("still loading", report["reason"])
+
+    def test_status_knows_about_a_cancel_that_was_not_carried_out(self) -> None:
+        self.unanswered, self.errors = ("http",), iter([KeyboardInterrupt()])
+        with self.assertRaises(KeyboardInterrupt):
+            JobRunner(self.config, self.store).run()
+        self.store.cancel(self.job)
+        self.assertTrue(status(self.config)["needs_recovery"])
+        self.unanswered = ()
+        JobRunner(self.config, self.store).recover()
+        self.assertEqual(self.running, [])
+        self.assertFalse(status(self.config)["needs_recovery"])
+
+    def test_nothing_is_left_to_do_after_a_cancel_that_came_too_late(self) -> None:
+        def run(client, *args, **options):
+            client.on_submit("p")
+            self.store.cancel(self.job)
+            return {"outputs": {}}
+        with patch.object(ComfyWorkflowRunner, "run", run):
+            JobRunner(self.config, self.store).run()
+        self.assertEqual(self.store.get(self.job)["status"], "cancelled")
+        self.assertFalse(status(self.config)["needs_recovery"])
+
+
 class SharedLockTests(TempCase):
+    def test_state_directory_from_the_environment_has_to_be_absolute(self) -> None:
+        for name in ("state", "./state"):
+            with self.subTest(name), self.assertRaises(ConfigError):
+                ArbiterConfig.load(env={"ASMA_STATE_DIR": name})
+
     def test_all_tools_follow_asma_config(self) -> None:
         path = self.dir / "elsewhere.json"
         path.write_text(json.dumps({"state_dir": str(self.dir / "state")}))
@@ -474,7 +569,8 @@ class SwitcherTests(TempCase):
         before = self.path.read_text()
         for target, monitor, why in (
                 ("huge", None, "can never fit"),
-                ("b", SimpleNamespace(read=lambda: unreadable), "gone")):
+                ("b", SimpleNamespace(read=lambda: unreadable), "gone"),
+                *(("b", PlentyOfMemory(level), f"pressure is {level}") for level in HIGH_PRESSURE)):
             with self.subTest(target):
                 result = self.switcher(monitor).use(target)
                 self.assertEqual((result["ok"], result["code"]), (False, "refused"))

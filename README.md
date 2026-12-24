@@ -74,7 +74,7 @@ Copy [`examples/config.example.json`](examples/config.example.json) to `~/.asma/
 | `llm.health_url` | answers 200 when the model is ready, 503 while it loads (as `llama-server` does) |
 | `llm.slots_url` | `llama-server`'s `/slots`, used to see whether the server is idle |
 | `llm.start` | command as an array of strings. No shell is involved, so `~` and `$HOME` are not expanded. It may stay in the foreground or return at once |
-| `llm.stop` | same. It has to stop the server for good, also while it is still loading; a supervisor that restarts it immediately defeats the purpose |
+| `llm.stop` | same. It has to stop the server for good, also while it is still loading and does not answer on its port yet. So stop the process or the launchd service instead of sending an HTTP request. A supervisor that restarts the server immediately defeats the purpose |
 | `llm.memory_gb` | memory the model needs. It is only started again if this fits. To find the number, compare `wired_projected_gb` in `asma-arbiter status` with the server running and stopped |
 | `llm.yield_policy` | `auto`: stop the server only after three idle polls. `force`: stop it even if busy. `none`: never stop it |
 | `llm.start_timeout_sec`, `llm.stop_timeout_sec` | how long the server may take to become healthy (300 seconds) and to stop (60 seconds) |
@@ -93,14 +93,14 @@ asma-arbiter run
 asma-arbiter recover
 ```
 
-`run` works through the queue and exits. For each job it checks memory, then asks ComfyUI to unload models, then stops the model server, and goes only as far as needed. It does not stop the server if that would free too little for the job, or if the server might not fit again afterwards. At the end it starts the model server again if it had stopped it. If a job still does not fit, it stays queued and `run` exits 1. A job is stopped after 30 minutes (`--kind image`), 1 hour (`audio`) or 4 hours (`video`).
+`run` works through the queue and exits. For each job it checks memory, then asks ComfyUI to unload models, then stops the model server, and goes only as far as needed. If the model server is loading, `run` waits for it first, because memory data does not show the model yet. It does not stop the server if that would free too little for the job, if the server might not fit again afterwards, or while memory pressure is too high to start anything. At the end it starts the model server again if it had stopped it. If a job still does not fit, it stays queued and `run` exits 1. A job is stopped after 30 minutes (`--kind image`), 1 hour (`audio`) or 4 hours (`video`).
 
 ### If something is interrupted
 
 - Ctrl-C, `SIGTERM` and closing the terminal: the workflow is cancelled, the job goes back to the queue, the model server is started again.
-- `SIGKILL`, a crash or a reboot: the next `run` or `recover` does the same. The lock is a kernel `flock`, which disappears with its holder, so there is no stale lock to delete. Before the model server is stopped, `yield.json` records that a restart is owed.
+- `SIGKILL`, a crash or a reboot: the next `run` or `recover` does the same. The lock is a kernel `flock`, which the kernel releases when its holder is gone, so there is no stale lock to delete. (If the arbiter was just starting a command, the lock can last a moment longer, until that command runs. `run` and `recover` wait up to 10 seconds for it.) Before the model server is stopped, `yield.json` records that a restart is owed.
 - ComfyUI stops answering in the middle of a job: `run` exits 1. The next `run` or `recover` cancels the workflow, or takes over its result if it was finished by then.
-- The model server does not fit or does not come up: `run` exits 1 and says why. `recover` tries again.
+- The model server does not fit, memory pressure is too high, or the server does not come up: `run` exits 1 and says why. `recover` tries again.
 
 A job that was cut off twice by a kill, a crash or a silent ComfyUI is marked failed instead of being tried a third time (`max_attempts`). Whenever something is left to do, `status` shows `needs_recovery`.
 
@@ -115,11 +115,11 @@ asma-switch list
 asma-switch use small
 ```
 
-`asma-watchdog` only probes, and exits 0 if the server is healthy, otherwise 1. With `--once` it also restarts a server that refuses connections, or that gave no healthy answer three times in a row. After six restarts within an hour it makes only one attempt every 15 minutes until the server is healthy again. It does nothing while a job or a switch holds the lock, and does not stop a server when memory cannot be read, because it could not start it again.
+`asma-watchdog` only probes, and exits 0 if the server is healthy, otherwise 1. With `--once` it also restarts a server that refuses connections, or that gave no healthy answer three times in a row. After six restarts within an hour it makes only one attempt every 15 minutes until the server is healthy again. It does nothing while a job or a switch holds the lock, and does not stop a server when memory cannot be read or memory pressure is too high, because it could not start it again.
 
-`asma-switch use` stops the server and starts it with another entry of `profiles`; a profile can have its own `start` and `memory_gb`. A model that can never fit is refused before anything is stopped. If the new model does not fit at the moment or does not become healthy, it goes back to the previous one. It does not wait for the server to be idle. The choice is written to the config file, and if the switch is interrupted, `asma-arbiter recover` starts the profile named there.
+`asma-switch use` stops the server and starts it with another entry of `profiles`; a profile can have its own `start` and `memory_gb`. A model that can never fit is refused before anything is stopped, and so is every switch while memory cannot be read or memory pressure is too high. If the new model does not fit at the moment or does not become healthy, it goes back to the previous one. It does not wait for the server to be idle. The choice is written to the config file, and if the switch is interrupted, `asma-arbiter recover` starts the profile named there.
 
-All three commands take `--config` (or `ASMA_CONFIG`) and `--state-dir` (or `ASMA_STATE_DIR`). They share one lock as long as they use the same state directory, by default the directory of the config file.
+All three commands take `--config` (or `ASMA_CONFIG`) and `--state-dir` (or `ASMA_STATE_DIR`). They share one lock as long as they use the same state directory, by default the directory of the config file. So always name the config file by the same path, not once directly and once through a symbolic link, and give `--state-dir` as an absolute path.
 
 ## Development
 

@@ -204,9 +204,14 @@ def resolve_state_dir(config_path: Path, data: Mapping[str, Any],
                       explicit: Optional[Path] = None,
                       env: Optional[Mapping[str, str]] = None) -> Path:
     """One rule for all three tools, so that they always share one lock file."""
-    chosen = explicit or (os.environ if env is None else env).get("ASMA_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    chosen = (os.environ if env is None else env).get("ASMA_STATE_DIR")
     if chosen:
-        return Path(chosen).expanduser()
+        path = Path(chosen).expanduser()
+        if not path.is_absolute():  # it would be another lock in every directory
+            raise ConfigError("ASMA_STATE_DIR must be an absolute path")
+        return path
     named = data.get("state_dir")
     if named is None:
         return config_path.parent
