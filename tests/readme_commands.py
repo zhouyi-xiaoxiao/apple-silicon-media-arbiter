@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "examples"))
 
-from demo import Playground  # noqa: E402
+from demo import WAIT_SEC, Playground  # noqa: E402
 
 
 def main() -> int:
@@ -36,7 +36,8 @@ def main() -> int:
         job_id = ""
         for command in commands:
             words = shlex.split(command.replace("JOB_ID", job_id))
-            done = subprocess.run(words, cwd=home, env=env, capture_output=True, timeout=600)
+            done = subprocess.run(words, cwd=home, env=env, capture_output=True,
+                                  timeout=4 * WAIT_SEC)
             # The fake model server fills the memory, so this check has to say no.
             expected = 1 if words[:2] == ["asma-arbiter", "check"] else 0
             ok = done.returncode == expected

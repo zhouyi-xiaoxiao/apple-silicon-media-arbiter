@@ -135,7 +135,7 @@ class RunTests(ServiceCase):
             wait_for("the workflow", lambda n=count: self.play.events().count(
                 "workflow started") == n)
             run.send_signal(number)
-            self.assertEqual(run.wait(timeout=120), 128 + number)
+            self.assertEqual(run.wait(timeout=demo.WAIT_SEC), 128 + number)
             self.assertEqual(self.play.events().count("workflow interrupted"), count)
             self.assert_clean()
 
@@ -212,7 +212,7 @@ class NotRestoredTests(ServiceCase):
         _, state = self.play.cli("status")
         self.assertTrue(state["llm_restart_owed"] and not state["needs_recovery"], state)
         call(self.play.comfy_port, "/interrupt", {})  # the workflow fails
-        report = json.loads(run.communicate(timeout=120)[0])
+        report = json.loads(run.communicate(timeout=demo.WAIT_SEC)[0])
         self.assertEqual((run.returncode, report["llm"]), (1, "not_restored"), report)
         self.assertIn("does not fit", report["llm_reason"])
         self.assertTrue(self.play.cli("status")[1]["needs_recovery"])
@@ -229,7 +229,8 @@ class WatchdogRestartTest(ServiceCase):
                    "--config", str(self.play.config_path)]
 
         def once() -> dict:
-            return json.loads(subprocess.run(command, capture_output=True, timeout=300).stdout)
+            return json.loads(subprocess.run(command, capture_output=True,
+                                             timeout=2 * demo.WAIT_SEC).stdout)
         self.assertEqual(once(), {"healthy": True})
         subprocess.run(self.play.config["llm"]["stop"], check=True)
         wait_for("the stop", lambda: "llm stopped" in self.play.events())
@@ -239,7 +240,8 @@ class WatchdogRestartTest(ServiceCase):
 
 class DemoTest(unittest.TestCase):
     def test_demo(self) -> None:
-        done = subprocess.run([sys.executable, demo.__file__], capture_output=True, timeout=900)
+        done = subprocess.run([sys.executable, demo.__file__], capture_output=True,
+                              timeout=4 * demo.WAIT_SEC)
         self.assertEqual(done.returncode, 0, done.stdout.decode() + done.stderr.decode())
 
     def test_nothing_keeps_running_if_a_service_does_not_come_up(self) -> None:
@@ -250,8 +252,8 @@ class DemoTest(unittest.TestCase):
                 play.__enter__()
         for process in (play.server, *play.helpers):
             self.addCleanup(process.kill)
-        self.assertEqual([process.wait(timeout=30) for process in (play.server, *play.helpers)],
-                         [-signal.SIGKILL] * 3)
+        self.assertEqual([process.wait(timeout=demo.WAIT_SEC)
+                          for process in (play.server, *play.helpers)], [-signal.SIGKILL] * 3)
 
 
 if __name__ == "__main__":

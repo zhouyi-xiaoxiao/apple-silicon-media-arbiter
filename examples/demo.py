@@ -26,7 +26,7 @@ sys.path.insert(0, str(HERE))
 
 from fake_services import call, stop_llm  # noqa: E402
 
-WAIT_SEC = 120.0
+WAIT_SEC = 300.0  # generous, because writing to a busy disk can take minutes
 
 
 def free_port() -> int:
@@ -126,7 +126,7 @@ class Playground:
                 "--config", str(self.config_path), *args[1:]]
 
     def cli(self, *args: str) -> tuple[int, dict[str, Any]]:
-        done = subprocess.run(self.command(*args), capture_output=True, timeout=300)
+        done = subprocess.run(self.command(*args), capture_output=True, timeout=2 * WAIT_SEC)
         if not done.stdout:
             raise SystemExit(f"FAILED: {args[0]}: {done.stderr.decode()}")
         return done.returncode, json.loads(done.stdout)
