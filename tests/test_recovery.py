@@ -233,7 +233,9 @@ class WatchdogRestartTest(ServiceCase):
                                              timeout=2 * demo.WAIT_SEC).stdout)
         self.assertEqual(once(), {"healthy": True})
         subprocess.run(self.play.config["llm"]["stop"], check=True)
-        wait_for("the stop", lambda: "llm stopped" in self.play.events())
+        # Until the process is gone its port is still open, and a probe that is cut off
+        # there does not count as "nothing is listening".
+        self.play.server.wait(timeout=demo.WAIT_SEC)
         self.assertEqual(once(), {"healthy": True, "restarted": True})
         self.assert_clean()
 
