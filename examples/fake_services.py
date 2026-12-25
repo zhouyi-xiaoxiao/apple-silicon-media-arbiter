@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socketserver
 import threading
 import time
 import urllib.error
@@ -59,6 +60,12 @@ def serve(port: int, routes: Routes) -> ThreadingHTTPServer:
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+
+        def server_bind(self) -> None:
+            # HTTPServer also looks up this machine's name, which can take half a
+            # minute on a Mac. The port is not open until that is done.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
 
     return Server(("127.0.0.1", port), Handler)
 
