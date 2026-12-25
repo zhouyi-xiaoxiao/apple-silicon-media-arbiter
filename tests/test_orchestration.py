@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 from apple_silicon_media_arbiter.arbiter import MediaArbiter
 from apple_silicon_media_arbiter.audio_client import AudioBackendClient
 from apple_silicon_media_arbiter.comfy_watchdog import ComfyWorkflowRunner
-from apple_silicon_media_arbiter.memory import MemoryMonitor, MemorySnapshot
+from apple_silicon_media_arbiter.memory import MemoryLimits, MemoryMonitor, MemorySnapshot
 from apple_silicon_media_arbiter.watchdog import LLMWatchdog
 
 
@@ -107,6 +107,7 @@ class ArbiterTests(unittest.TestCase):
                 llm_health=lambda: {"healthy": True, "busy_slots": 0},
                 stop_comfy=lambda: stopped.append(True),
                 start_llm=lambda: started.append(True),
+                limits=MemoryLimits(94, 102),
             )
             self.assertEqual(arbiter.yield_llm(policy="auto", idle_poll_interval=0.0), "yielded")
             self.assertTrue((Path(d) / "yield.json").exists())
@@ -145,10 +146,10 @@ class WatchdogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             wd = LLMWatchdog(Path(d) / "watchdog.json")
             with patch("apple_silicon_media_arbiter.watchdog.http_json", return_value={"status": "loading"}), \
-                 patch("apple_silicon_media_arbiter.watchdog.run_bytes") as mock_run:
+                 patch.object(wd, "_restart") as mock_restart:
                 res = wd.run_once()
             self.assertTrue(res.get("loading"))
-            mock_run.assert_not_called()
+            mock_restart.assert_not_called()
 
 
 if __name__ == "__main__":
